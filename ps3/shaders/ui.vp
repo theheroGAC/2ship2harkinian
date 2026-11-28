@@ -1,0 +1,10 @@
+!!VP2.0
+#var float4x4 mvp :  : c[0], 4 : 0 : 1
+DP4 R0.x, v[0], c[0];
+DP4 R0.y, v[0], c[1];
+DP4 R0.z, v[0], c[2];
+DP4 R0.w, v[0], c[3];
+MOV o[HPOS], R0;
+MOV o[COL0], v[3];
+MOV o[TEX0], v[8];
+END

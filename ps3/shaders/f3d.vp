@@ -1,0 +1,19 @@
+!!VP2.0
+MOV o[HPOS], v[0];
+MOV R0.xy, v[1];
+MOV R0.z, v[2].x;
+MOV R0.w, v[3].x;
+MOV o[TEX0], R0;
+MOV R1.xy, v[4];
+MOV R1.z, v[5].x;
+MOV R1.w, v[6].x;
+MOV o[TEX1], R1;
+MOV o[TEX2], v[7];
+MOV o[TEX3], v[15];
+MOV o[COL0], v[9];
+MOV o[COL1], v[10];
+MOV o[TEX4], v[11];
+MOV o[TEX5], v[12];
+MOV o[TEX6], v[13];
+MOV o[TEX7], v[14];
+END
