@@ -1,84 +1,84 @@
 # 2Ship2Harkinian - PlayStation 3 Port (`SH2HPS300`)
 
 **Ported to PlayStation 3 by [theheroGAC](https://github.com/theheroGAC)**  
-Basato su **2Ship2Harkinian v5.1.0 ("Beatrice Alfa")** di **HarbourMasters** — porting nativo decompilato di *The Legend of Zelda: Majora's Mask*.
+Based on **2Ship2Harkinian v5.1.0 ("Beatrice Alfa")** by **HarbourMasters** — a native decompilation port of *The Legend of Zelda: Majora's Mask*.
 
 ---
 
-## Caratteristiche del Port PS3
+## PS3 Port Features
 
-- **Rendering 3D Nativo su GPU RSX (`librsx` / `gcm_sys`)**:
-  - Implementazione nativa completa di `Fast::GfxRenderingAPIRSX` e `Fast::GfxWindowBackendPS3`.
-  - Vertex e Fragment Shader RSX precompilati (`cgcomp -a` + `bin2s`) per il combiner Fast3D N64 a 1 ciclo (`f3d1.fp`), 2 cicli (`f3d2.fp`), trasformazione vertici (`f3d.vp`) e pipeline UI/ImGui (`ui.vp`, `ui.fp`).
-  - Double-buffering in memoria RSX con sincronizzazione hardware via fence label (`rsxSetWriteBackendLabel`), supporto risoluzioni HD (`720p` / `1080p`), correzione Overscan TV regolabile (`85%` – `100%`), filtri texture 3D selezionabili (*Three-Point N64*, *Lineare HD*, *Nearest Pixel*), framebuffer offscreen ed effetti profondità.
-  - Renderer nativo RSX per **Dear ImGui** che permette l'apertura e la navigazione tramite gamepad anche del menu avanzato di potenziamenti **BenMenu** di 2Ship2Harkinian.
-- **Audio Cell 48 kHz a Bassa Latenza**:
-  - Sottosistema audio dedicato su thread PPU ad alta priorità (`2ship_audio`) tramite `cellAudio` (`audioPortOpen`, 8 blocchi stereo float).
-  - Resampler lineare con controllo dinamico del drift dal mixer N64 (`32000 Hz` S16 stereo) a `48000 Hz` float stereo e decodifica Big-Endian per tracce Ogg Vorbis / WAV / MP3 / FLAC / ADPCM.
-- **Controlli DualShock 3 / SIXAXIS (`ioPad`) & Vibrazione**:
-  - Supporto fino a 4 controller PS3 con stick analogici calibrati, levette invertibili, scorciatoie C-Buttons su levetta destra (`R-Stick`) e pulsanti frontali/dorsali, più emulazione **N64 Rumble Pak** sui motori `small_motor` / `large_motor` del DualShock 3.
-- **Salvataggi Automatici e Manuali su HDD PS3**:
-  - Tutte le partite (New Cycle Save, Owl Save e Backup), la configurazione di 2Ship (`2ship2harkinian.json`) e le impostazioni rapide PS3 (`ps3_settings.cfg`) vengono salvate e sincronizzate su `/dev_hdd0/2ship2harkinian/saves/`.
-- **Importazione Guidata dei Dati da USB / HDD**:
-  - Se l'archivio `mm.o2r` non è ancora presente su `/dev_hdd0/2ship2harkinian/mm.o2r`, all'avvio compare un'interfaccia grafica RSX dedicata che scansiona automaticamente `/dev_usb000..007`, `/dev_hdd0/2ship2harkinian`, `/dev_hdd0/ROMS`, `/dev_hdd0/packages` e copia `mm.o2r` su HDD con barra di avanzamento.
-
----
-
-## Installazione su PlayStation 3 (CFW / HEN)
-
-1. Installa il pacchetto **`2Ship2Harkinian-PS3.gnpdrm.pkg`** (o `2Ship2Harkinian-PS3.pkg`) dal menu **Package Manager -> Install Package Files** della XMB.
-   - L'archivio engine **`2ship.o2r`** è già incluso dentro il `.pkg` (`USRDIR/2ship.o2r`) e viene copiato automaticamente in `/dev_hdd0/2ship2harkinian/2ship.o2r` al primo avvio.
-2. Genera il file **`mm.o2r`** sul PC a partire dalla tua copia legale della ROM **The Legend of Zelda: Majora's Mask (USA v1.0, NTSC-U, CRC1 `0x5354631C` / SHA-1 `d6133ace5afaa0882cf214cf88daba39e266c078`)** usando l'estrattore ufficiale di 2Ship2Harkinian.
-3. Fornisci `mm.o2r` alla PS3 in uno dei due modi seguenti:
-   - **Metodo USB Automatico (Consigliato)**: copia `mm.o2r` nella root di una chiavetta USB FAT32 (`/dev_usb000/mm.o2r` o `/dev_usb000/2ship2harkinian/mm.o2r`), inseriscila nella PS3, avvia **2Ship2Harkinian PS3** e premi **QUADRATO** nella schermata di configurazione iniziale per importarlo su `/dev_hdd0/2ship2harkinian/mm.o2r`.
-   - **Metodo FTP / File Manager**: copia direttamente `mm.o2r` in `/dev_hdd0/2ship2harkinian/mm.o2r` (via FTP, multiMAN o IrisMAN).
+- **Native 3D Rendering on the RSX GPU (`librsx` / `gcm_sys`)**:
+  - Complete native implementation of `Fast::GfxRenderingAPIRSX` and `Fast::GfxWindowBackendPS3`.
+  - Precompiled RSX Vertex and Fragment Shaders (`cgcomp -a` + `bin2s`) for the N64 Fast3D combiner in 1-cycle (`f3d1.fp`), 2-cycle (`f3d2.fp`), vertex transformation (`f3d.vp`) and the UI/ImGui pipeline (`ui.vp`, `ui.fp`).
+  - Double buffering in RSX memory with hardware synchronization via fence label (`rsxSetWriteBackendLabel`), HD resolution support (`720p` / `1080p`), adjustable TV Overscan correction (`85%` – `100%`), selectable 3D texture filtering (*Three-Point N64*, *Linear HD*, *Nearest Pixel*), offscreen framebuffer and depth effects.
+  - Native RSX renderer for **Dear ImGui**, which allows the advanced **BenMenu** enhancement menu of 2Ship2Harkinian to be opened and navigated with a gamepad.
+- **Low-Latency 48 kHz Cell Audio**:
+  - Dedicated audio subsystem on a high-priority PPU thread (`2ship_audio`) through `cellAudio` (`audioPortOpen`, 8 stereo float blocks).
+  - Linear resampler with dynamic drift control from the N64 mixer (`32000 Hz` S16 stereo) to `48000 Hz` float stereo, plus Big-Endian decoding for Ogg Vorbis / WAV / MP3 / FLAC / ADPCM tracks.
+- **DualShock 3 / SIXAXIS Controls (`ioPad`) & Rumble**:
+  - Support for up to 4 PS3 controllers with calibrated analog sticks, invertible sticks, C-Button shortcuts on the right stick (`R-Stick`) and face/shoulder buttons, plus **N64 Rumble Pak** emulation on the DualShock 3 `small_motor` / `large_motor` motors.
+- **Automatic and Manual Saves on the PS3 HDD**:
+  - All save files (New Cycle Save, Owl Save and Backup), the 2Ship configuration (`2ship2harkinian.json`) and the PS3 quick settings (`ps3_settings.cfg`) are written and synchronized to `/dev_hdd0/2ship2harkinian/saves/`.
+- **Guided Data Import from USB / HDD**:
+  - If the `mm.o2r` archive is not yet present at `/dev_hdd0/2ship2harkinian/mm.o2r`, a dedicated RSX graphical interface appears at startup that automatically scans `/dev_usb000..007`, `/dev_hdd0/2ship2harkinian`, `/dev_hdd0/ROMS`, `/dev_hdd0/packages` and copies `mm.o2r` to the HDD with a progress bar.
 
 ---
 
-## Mappatura Controlli DualShock 3
+## Installing on PlayStation 3 (CFW / HEN)
 
-| Pulsante PS3 | Azione N64 / 2Ship2Harkinian |
+1. Install the **`2Ship2Harkinian-PS3.gnpdrm.pkg`** package (or `2Ship2Harkinian-PS3.pkg`) from the XMB **Package Manager -> Install Package Files** menu.
+   - The engine archive **`2ship.o2r`** is already bundled inside the `.pkg` (`USRDIR/2ship.o2r`) and is copied automatically to `/dev_hdd0/2ship2harkinian/2ship.o2r` on first launch.
+2. Generate the **`mm.o2r`** file on your PC from your own legal copy of the **The Legend of Zelda: Majora's Mask (USA v1.0, NTSC-U, CRC1 `0x5354631C` / SHA-1 `d6133ace5afaa0882cf214cf88daba39e266c078`)** ROM using the official 2Ship2Harkinian extractor.
+3. Provide `mm.o2r` to the PS3 in one of the following two ways:
+   - **Automatic USB Method (Recommended)**: copy `mm.o2r` to the root of a FAT32 USB drive (`/dev_usb000/mm.o2r` or `/dev_usb000/2ship2harkinian/mm.o2r`), plug it into the PS3, launch **2Ship2Harkinian PS3** and press **SQUARE** on the initial setup screen to import it to `/dev_hdd0/2ship2harkinian/mm.o2r`.
+   - **FTP / File Manager Method**: copy `mm.o2r` directly to `/dev_hdd0/2ship2harkinian/mm.o2r` (via FTP, multiMAN or IrisMAN).
+
+---
+
+## DualShock 3 Control Mapping
+
+| PS3 Button | N64 / 2Ship2Harkinian Action |
 | :--- | :--- |
-| **Croce (X)** | Pulsante **A** |
-| **Quadrato** | Pulsante **B** |
-| **L2** | Grilletto **Z** (Z-Targeting / Scudo) |
-| **R1** | Dorsale **R** (Scudo) |
-| **L1** | Dorsale **L** (Mappa / Levitazione) |
-| **Start** | **Start** (Menu Pausa / Inventario) |
-| **Triangolo / Cerchio / R2 / L3** | **C-Left** / **C-Right** / **C-Down** / **C-Up** |
-| **Levetta Analogica Destra** | **C-Up / C-Down / C-Left / C-Right** + Camera Libera |
-| **Levetta Analogica Sinistra** | Analog Stick N64 (Movimento) |
-| **D-Pad** | D-Pad (Oggetti rapidi / Ocarina / Navigazione Menu) |
-| **SELECT** oppure **L3 + R3** | Apre il **Menu Rapido PS3** in-game |
+| **Cross (X)** | **A** Button |
+| **Square** | **B** Button |
+| **L2** | **Z** Trigger (Z-Targeting / Shield) |
+| **R1** | **R** Shoulder (Shield) |
+| **L1** | **L** Shoulder (Map / Levitation) |
+| **Start** | **Start** (Pause Menu / Inventory) |
+| **Triangle / Circle / R2 / L3** | **C-Left** / **C-Right** / **C-Down** / **C-Up** |
+| **Right Analog Stick** | **C-Up / C-Down / C-Left / C-Right** + Free Camera |
+| **Left Analog Stick** | N64 Analog Stick (Movement) |
+| **D-Pad** | D-Pad (Quick items / Ocarina / Menu Navigation) |
+| **SELECT** or **L3 + R3** | Opens the in-game **PS3 Quick Menu** |
 
 ---
 
-## Menu Rapido PS3 (`SELECT` o `L3 + R3`)
+## PS3 Quick Menu (`SELECT` or `L3 + R3`)
 
-Premendo **SELECT** (o **L3 + R3**) in qualsiasi momento durante il gioco si apre l'overlay nativo RSX con:
-- **Riprendi Partita**
-- **Volume Audio Master** (`0%` – `150%`)
-- **Adattamento Schermo TV (Overscan)** (`85%` – `100%`)
-- **Filtro Texture 3D RSX** (*Three-Point N64*, *Lineare HD*, *Nearest Pixel*)
-- **Frame Rate (Interpolazione)** (`20 FPS` originale N64, `30 FPS`, `60 FPS` fluido)
-- **Sincronia Verticale (VSync)** (`ON` / `OFF`)
-- **Scambia Levette Analogiche** (`NO` / `SI`)
-- **Apri Menu Potenziamenti 2S2H (BenMenu)** (navigabile con D-Pad, Croce, Cerchio, L1/R1)
-- **Salva Partita e Impostazioni su HDD Ora** (esegue il salvataggio immediato su `/dev_hdd0/2ship2harkinian/saves/` con feedback di vibrazione)
+Pressing **SELECT** (or **L3 + R3**) at any time during gameplay opens the native RSX overlay with:
+- **Resume Game**
+- **Master Audio Volume** (`0%` – `150%`)
+- **TV Screen Adjustment (Overscan)** (`85%` – `100%`)
+- **RSX 3D Texture Filter** (*Three-Point N64*, *Linear HD*, *Nearest Pixel*)
+- **Frame Rate (Interpolation)** (`20 FPS` original N64, `30 FPS`, smooth `60 FPS`)
+- **Vertical Sync (VSync)** (`ON` / `OFF`)
+- **Swap Analog Sticks** (`NO` / `YES`)
+- **Open 2S2H Enhancement Menu (BenMenu)** (navigable with D-Pad, Cross, Circle, L1/R1)
+- **Save Game and Settings to HDD Now** (performs an immediate save to `/dev_hdd0/2ship2harkinian/saves/` with vibration feedback)
 
 ---
 
-## Compilazione e Creazione dei Pacchetti PKG
+## Building and Creating the PKG Packages
 
-Prerequisiti: toolchain **ps3dev / PSL1GHT** in `/mnt/d/ps3dev-sdk` (compilatore `ppu-gcc` / `ppu-g++`, `cgcomp`, `sprxlinker`, `make_self_npdrm`, `sfo`, `pkg`, `package_finalize`).
+Prerequisites: **ps3dev / PSL1GHT** toolchain in `/mnt/d/ps3dev-sdk` (`ppu-gcc` / `ppu-g++` compiler, `cgcomp`, `sprxlinker`, `make_self_npdrm`, `sfo`, `pkg`, `package_finalize`).
 
 ```bash
 ./build.sh
 ./package.sh
 ```
 
-Output generati:
-- `build/2ship.elf` — eseguibile PPU 64-bit Big-Endian
-- `pkgbuild/PS3_GAME/USRDIR/EBOOT.BIN` — binario NPDRM firmato
-- `dist/2Ship2Harkinian-PS3.pkg` — pacchetto standard PS3
-- `dist/2Ship2Harkinian-PS3.gnpdrm.pkg` — pacchetto finalizzato per PS3 CFW / HEN
+Generated outputs:
+- `build/2ship.elf` — 64-bit Big-Endian PPU executable
+- `pkgbuild/PS3_GAME/USRDIR/EBOOT.BIN` — signed NPDRM binary
+- `dist/2Ship2Harkinian-PS3.pkg` — standard PS3 package
+- `dist/2Ship2Harkinian-PS3.gnpdrm.pkg` — finalized package for PS3 CFW / HEN
