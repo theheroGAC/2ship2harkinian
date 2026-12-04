@@ -364,6 +364,8 @@ static Ps3UserConfig g_ps3Config = { 100, 100, 0, 1, 60, 0 };
 
 static Ps3PadState g_padStates[4];
 static uint32_t g_prevButtons[4];
+static uint32_t g_latchedPressed[4];
+static uint32_t g_suppressedGameMask[4];
 static uint64_t g_rumbleStopUs[4];
 
 #define PS3_AUDIO_RING_FRAMES 16384u
@@ -602,7 +604,6 @@ void ps3BootTrace(const char* msg) {
     __sync_lock_release(&g_bootTraceSpin);
 
     ps3Lv2WriteLine(PS3_ROOT_DIR "/boot_trace.txt", trunc, line, (u64)(mlen + 1));
-    ps3Lv2WriteLine("/dev_hdd0/tmp/2ship_boot_trace.txt", trunc, line, (u64)(mlen + 1));
 }
 
 void ps3BootTraceFmt(const char* fmt, ...) {
@@ -735,6 +736,10 @@ void ps3HwPoll(void) {
     ps3InputPoll();
 }
 
+void ps3HwPollSysutilOnly(void) {
+    sysUtilCheckCallback();
+}
+
 int ps3HwShouldQuit(void) {
     return g_ps3QuitRequested;
 }
@@ -764,6 +769,8 @@ void ps3HwShutdown(void) {
 int ps3InputInit(void) {
     memset(g_padStates, 0, sizeof(g_padStates));
     memset(g_prevButtons, 0, sizeof(g_prevButtons));
+    memset(g_latchedPressed, 0, sizeof(g_latchedPressed));
+    memset(g_suppressedGameMask, 0, sizeof(g_suppressedGameMask));
     memset(g_rumbleStopUs, 0, sizeof(g_rumbleStopUs));
     ioPadInit(7);
     for (int i = 0; i < 4; ++i) {
@@ -786,6 +793,8 @@ void ps3InputPoll(void) {
             st->pressed = 0;
             st->released = g_prevButtons[i];
             g_prevButtons[i] = 0;
+            g_latchedPressed[i] = 0;
+            g_suppressedGameMask[i] = 0;
             st->lx = 0;
             st->ly = 0;
             st->rx = 0;
@@ -830,6 +839,8 @@ void ps3InputPoll(void) {
         st->released = g_prevButtons[i] & ~b;
         st->buttons = b;
         g_prevButtons[i] = b;
+        g_latchedPressed[i] |= st->pressed;
+        g_suppressedGameMask[i] &= b;
 
         int rawLx = ((int)pdata.ANA_L_H - 128) * 256;
         int rawLy = ((int)pdata.ANA_L_V - 128) * 256;
@@ -878,6 +889,29 @@ void ps3InputGetState(int port, Ps3PadState* out) {
     *out = g_padStates[port];
 }
 
+uint32_t ps3InputConsumePressed(int port) {
+    if (port < 0 || port >= 4) {
+        return 0u;
+    }
+    uint32_t v = g_latchedPressed[port];
+    g_latchedPressed[port] = 0u;
+    return v;
+}
+
+void ps3InputSuppressUntilReleased(int port, uint32_t mask) {
+    if (port < 0 || port >= 4) {
+        return;
+    }
+    g_suppressedGameMask[port] |= (mask & g_padStates[port].buttons);
+}
+
+uint32_t ps3InputGetSuppressedMask(int port) {
+    if (port < 0 || port >= 4) {
+        return 0u;
+    }
+    return g_suppressedGameMask[port];
+}
+
 void ps3InputSetRumble(int port, uint8_t smallMotor, uint8_t largeMotor) {
     if (port < 0 || port >= 4) {
         return;
@@ -905,8 +939,36 @@ typedef struct {
 
 static volatile uint32_t g_wdFrame = 0;
 static volatile uint32_t g_wdSeq = 0;
-static volatile uint32_t g_wdTraceCount = 0;
 static Ps3WdEntry g_wdRing[8];
+static volatile uint32_t g_wdStallPending = 0;
+static volatile uint32_t g_wdLastStallMs = 0;
+static volatile uint32_t g_wdLastStallFrame = 0;
+static volatile uint32_t g_wdLastStallStage = 0;
+static volatile uint32_t g_wdLastStallA = 0;
+static volatile uint32_t g_wdLastStallB = 0;
+static char g_wdLastStallName[48];
+
+int ps3WdPopLastStall(uint32_t* outMs, uint32_t* outFrame, uint32_t* outStage,
+                      uint32_t* outA, uint32_t* outB, char* outName, size_t nameCap) {
+    if (!g_wdStallPending) {
+        return 0;
+    }
+    __asm__ __volatile__("lwsync" ::: "memory");
+    if (outMs) *outMs = g_wdLastStallMs;
+    if (outFrame) *outFrame = g_wdLastStallFrame;
+    if (outStage) *outStage = g_wdLastStallStage;
+    if (outA) *outA = g_wdLastStallA;
+    if (outB) *outB = g_wdLastStallB;
+    if (outName && nameCap > 0) {
+        size_t i = 0;
+        for (; i + 1u < nameCap && i < sizeof(g_wdLastStallName) && g_wdLastStallName[i] != '\0'; ++i) {
+            outName[i] = g_wdLastStallName[i];
+        }
+        outName[i] = '\0';
+    }
+    g_wdStallPending = 0;
+    return 1;
+}
 
 void ps3WdBeat(uint32_t frame) {
     g_wdFrame = frame;
@@ -943,16 +1005,7 @@ uint32_t ps3WdFrame(void) {
 }
 
 int ps3WdTraceWindow(void) {
-    uint32_t f = g_wdFrame;
-    if (f < 1468u) {
-        return 0;
-    }
-    uint32_t c = g_wdTraceCount;
-    if (c >= 180u) {
-        return 0;
-    }
-    g_wdTraceCount = c + 1u;
-    return 1;
+    return 0;
 }
 
 static void ps3AudioThreadEntry(void* arg) {
@@ -966,45 +1019,35 @@ static void ps3AudioThreadEntry(void* arg) {
     }
     uint32_t writeBlock = ((uint32_t)(*readIndexAddr) + 2u) % nblk;
     uint32_t lastBeatFrame = 0;
+    uint32_t stallLoggedFrame = 0;
     uint64_t lastBeatUs = 0;
-    uint64_t lastDumpUs = 0;
-    uint32_t lastDumpSeq = 0;
-    int wdDumps = 0;
 
     while (g_audioThreadRunning) {
         uint32_t curFrame = g_wdFrame;
         if (curFrame != lastBeatFrame) {
             lastBeatFrame = curFrame;
             lastBeatUs = ps3GetTimeUs();
-        } else if (curFrame > 0 && wdDumps < 4) {
+        } else if (curFrame > 0 && lastBeatUs != 0) {
             uint64_t nowUs = ps3GetTimeUs();
-            if (lastBeatUs != 0 && (nowUs - lastBeatUs) >= 2500000ULL &&
-                (lastDumpUs == 0 || (nowUs - lastDumpUs) >= 3000000ULL)) {
-                uint32_t sNow = g_wdSeq;
-                uint32_t dSeq = sNow - lastDumpSeq;
-                lastDumpUs = nowUs;
-                lastDumpSeq = sNow;
-                wdDumps++;
-                unsigned long long totalKb = 0, availKb = 0, sbrkUsedKb = 0, sbrkTotalKb = 0;
-                ps3BootQueryMem(&totalKb, &availKb, &sbrkUsedKb, &sbrkTotalKb);
-                uint32_t hwNow = (uint32_t)(*readIndexAddr) % nblk;
-                ps3BootTraceFmt("watchdog: stall#%d f=%u ms=%u seq=%u dseq=%u sbrk=%u/%u audio=%u/%u hw=%u wb=%u",
-                                wdDumps, (unsigned)curFrame,
-                                (unsigned)((nowUs - lastBeatUs) / 1000ULL),
-                                (unsigned)sNow, (unsigned)dSeq,
-                                (unsigned)sbrkUsedKb, (unsigned)sbrkTotalKb,
-                                (unsigned)((g_audioWritePos - g_audioReadPos) & PS3_AUDIO_RING_MASK),
-                                (unsigned)PS3_AUDIO_RING_FRAMES,
-                                (unsigned)hwNow, (unsigned)writeBlock);
-                for (uint32_t k = 0; k < 8u; ++k) {
-                    uint32_t slot = (sNow - 7u + k) & 7u;
-                    Ps3WdEntry e = g_wdRing[slot];
-                    if (e.seq != 0) {
-                        ps3BootTraceFmt("watchdog: ring[%u] seq=%u f=%u st=%u a=0x%x b=0x%x '%s'",
-                                        (unsigned)k, (unsigned)e.seq, (unsigned)e.frame,
-                                        (unsigned)e.stage, (unsigned)e.a, (unsigned)e.b, e.name);
+            uint32_t stallMs = (nowUs > lastBeatUs) ? (uint32_t)((nowUs - lastBeatUs) / 1000ULL) : 0u;
+            if (stallMs >= 180u) {
+                g_wdLastStallMs = stallMs;
+                if (stallLoggedFrame != curFrame) {
+                    uint32_t sNow = g_wdSeq;
+                    Ps3WdEntry e = g_wdRing[sNow & 7u];
+                    g_wdLastStallFrame = curFrame;
+                    g_wdLastStallStage = e.stage;
+                    g_wdLastStallA = e.a;
+                    g_wdLastStallB = e.b;
+                    size_t ni = 0;
+                    for (; ni + 1u < sizeof(g_wdLastStallName) && e.name[ni] != '\0'; ++ni) {
+                        g_wdLastStallName[ni] = e.name[ni];
                     }
+                    g_wdLastStallName[ni] = '\0';
+                    stallLoggedFrame = curFrame;
                 }
+                __asm__ __volatile__("lwsync" ::: "memory");
+                g_wdStallPending = 1u;
             }
         }
         uint32_t hwBlock = (uint32_t)(*readIndexAddr) % nblk;

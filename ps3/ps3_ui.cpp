@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/systime.h>
 #include <sysmodule/sysmodule.h>
 
 #include "ship/Context.h"
@@ -33,10 +34,36 @@ typedef struct FoundCandidate {
 static FoundCandidate g_foundMmo2r;
 static FoundCandidate g_found2shipO2r;
 static FoundCandidate g_foundRom;
-static char g_statusMessage[256] = "Pronto. Premi [X] per scansionare USB/HDD o [QUADRATO] per importare.";
+static char g_statusMessage[256] = "Ready. Press [X] to scan USB/HDD or [SQUARE] to import.";
 static int g_quickMenuOpen = 0;
 static int g_quickMenuCursor = 0;
+static const int kQuickMenuNumItems = 8;
 static int g_saveFeedbackTimer = 0;
+static uint32_t g_qmPrevButtons = 0;
+static uint32_t g_qmIgnoreUntilRelease = 0;
+static uint32_t g_qmHoldBtn = 0;
+static uint64_t g_qmHoldStartUs = 0;
+static uint64_t g_qmHoldLastRepeatUs = 0;
+
+static uint64_t ps3UiGetTimeUs(void) {
+    u64 sec = 0, nsec = 0;
+    sysGetCurrentTime(&sec, &nsec);
+    return (uint64_t)sec * 1000000ULL + ((uint64_t)nsec / 1000ULL);
+}
+
+static void drawFittedTextShadow(float x, float y, float maxWidth, float scale, uint32_t argb, const char* text) {
+    if (!text || maxWidth <= 0.0f) {
+        return;
+    }
+    float measured = ps3FontMeasureText(scale, text);
+    if (measured > maxWidth && measured > 0.0f) {
+        scale *= (maxWidth / measured);
+        if (scale < 0.75f) {
+            scale = 0.75f;
+        }
+    }
+    ps3FontDrawTextShadow(x, y, scale, argb, text);
+}
 
 static int fileExistsSize(const char* path, uint64_t* outSize) {
     struct stat st;
@@ -167,15 +194,15 @@ static void scanAllStorageLocations(void) {
 
     if (g_foundMmo2r.isO2r) {
         snprintf(g_statusMessage, sizeof(g_statusMessage),
-                 "TROVATO mm.o2r (%llu MB) in %s!",
+                 "FOUND mm.o2r (%llu MB) at %s!",
                  (unsigned long long)(g_foundMmo2r.sizeBytes / (1024 * 1024)), g_foundMmo2r.path);
     } else if (g_foundRom.isRom && g_foundRom.validCrc) {
         snprintf(g_statusMessage, sizeof(g_statusMessage),
-                 "ROM Majora's Mask USA trovata (CRC 0x%08X). Serve mm.o2r generato o su USB.",
+                 "Majora's Mask USA ROM found (CRC 0x%08X). Generated mm.o2r required on USB/HDD.",
                  g_foundRom.crc1);
     } else {
         snprintf(g_statusMessage, sizeof(g_statusMessage),
-                 "mm.o2r non trovato. Inserisci una USB con mm.o2r e premi [X] o [QUADRATO].");
+                 "mm.o2r not found. Insert a USB drive with mm.o2r and press [X] or [SQUARE].");
     }
 }
 
@@ -214,7 +241,7 @@ static void renderProgressScreen(const char* title, const char* fileMsg, uint64_
              (unsigned long long)(totalBytes / 1024));
     ps3FontDrawTextShadow(pbx + 16.0f, pby + 9.0f, 1.8f, 0xFFFFFFFF, progText);
     ps3FontDrawTextShadow(bx + 26.0f, by + bh - 42.0f, 1.5f, 0xFFD0B8F0,
-                          "PORT BY theheroGAC - Non spegnere il sistema PS3...");
+                          "PORT BY theheroGAC - Do not turn off the PS3 system...");
     ps3RsxEndUiFrame();
 }
 
@@ -280,7 +307,7 @@ static int copyFileWithProgress(const char* srcPath, const char* dstPath, const 
             if (!firstFrameLogged) {
                 ps3BootTrace("copy: before first renderProgressScreen");
             }
-            renderProgressScreen("IMPORTAZIONE DATI SU HDD PS3", label, copied, totalSize);
+            renderProgressScreen("IMPORTING DATA TO PS3 HDD", label, copied, totalSize);
             if (!firstFrameLogged) {
                 ps3BootTrace("copy: after first renderProgressScreen");
                 firstFrameLogged = 1;
@@ -332,10 +359,10 @@ extern "C" void ps3UiShowFatalAndWait(const char* title, const char* line1, cons
     char memLine[192];
     char stepLine[256];
     snprintf(memLine, sizeof(memLine),
-        "RAM LV2 libera: %llu KB / %llu KB  |  Heap sbrk: %llu / %llu KB",
+        "Free LV2 RAM: %llu KB / %llu KB  |  Heap sbrk: %llu / %llu KB",
         availKb, totalKb, sbrkUsedKb, sbrkTotalKb);
     snprintf(stepLine, sizeof(stepLine),
-        "Ultimo passo boot: %.180s", lastStep ? lastStep : "sconosciuto");
+        "Last boot step: %.180s", lastStep ? lastStep : "unknown");
 
     int frames = 0;
     while (!ps3HwShouldQuit()) {
@@ -361,7 +388,7 @@ extern "C" void ps3UiShowFatalAndWait(const char* title, const char* line1, cons
         ps3RsxDrawRect(px, py + 66.0f, pw, 3.0f, 0xFFE6B840);
 
         ps3FontDrawTextShadow(px + 24.0f, py + 18.0f, 2.3f, 0xFFFFDF6D,
-            (title && title[0]) ? title : "2SHIP2HARKINIAN PS3 - ERRORE DI AVVIO");
+            (title && title[0]) ? title : "2SHIP2HARKINIAN PS3 - BOOT ERROR");
 
         float cy = py + 94.0f;
         if (line1 && line1[0]) {
@@ -382,13 +409,13 @@ extern "C" void ps3UiShowFatalAndWait(const char* title, const char* line1, cons
         ps3FontDrawTextShadow(px + 26.0f, cy, 1.55f, 0xFFA6FFAF, memLine);
         cy += 38.0f;
         ps3FontDrawTextShadow(px + 26.0f, cy, 1.45f, 0xFFD8D0E8,
-            "Log dettagliato salvato in /dev_hdd0/2ship2harkinian/boot_trace.txt");
+            "Detailed log saved to /dev_hdd0/2ship2harkinian/boot_trace.txt");
 
         float fy = py + ph - 52.0f;
         ps3RsxDrawRect(px, fy, pw, 52.0f, 0xFF3A0D18);
         ps3RsxDrawRect(px, fy, pw, 2.0f, 0xFFE6B840);
         ps3FontDrawTextShadow(px + 24.0f, fy + 14.0f, 1.75f, 0xFFFFDF6D,
-            "Premi [X] o [START] per tornare alla XMB");
+            "Press [X] or [START] to return to XMB");
 
         ps3RsxEndUiFrame();
         frames++;
@@ -405,7 +432,7 @@ static void ps3TerminateHandler(void) {
     inTerminate = 1;
 
     char whatBuf[240];
-    snprintf(whatBuf, sizeof(whatBuf), "%s", "std::terminate invocato senza eccezione attiva");
+    snprintf(whatBuf, sizeof(whatBuf), "%s", "std::terminate called without an active exception");
     std::exception_ptr eptr = std::current_exception();
     if (eptr) {
         try {
@@ -413,13 +440,13 @@ static void ps3TerminateHandler(void) {
         } catch (const std::exception& e) {
             snprintf(whatBuf, sizeof(whatBuf), "%.230s", (e.what() && e.what()[0]) ? e.what() : "std::exception");
         } catch (...) {
-            snprintf(whatBuf, sizeof(whatBuf), "%s", "Eccezione C++ sconosciuta");
+            snprintf(whatBuf, sizeof(whatBuf), "%s", "Unknown C++ exception");
         }
     }
     ps3UiShowFatalAndWait(
-        "2SHIP2HARKINIAN PS3 - ECCEZIONE C++ NON GESTITA",
+        "2SHIP2HARKINIAN PS3 - UNHANDLED C++ EXCEPTION",
         whatBuf,
-        "Controlla boot_trace.txt su /dev_hdd0/2ship2harkinian/",
+        "Check boot_trace.txt in /dev_hdd0/2ship2harkinian/",
         "");
     _exit(1);
 }
@@ -465,20 +492,20 @@ extern "C" int ps3UiRunMissingDataScreen(const char* reasonMsg) {
             int importedAny = 0;
             if (!hasHdd2ship && g_found2shipO2r.isCustomO2r) {
                 if (copyFileWithProgress(g_found2shipO2r.path, PS3_ROOT_DIR "/2ship.o2r",
-                                         "Copia di 2ship.o2r in /dev_hdd0/2ship2harkinian/2ship.o2r...")) {
+                                         "Copying 2ship.o2r to /dev_hdd0/2ship2harkinian/2ship.o2r...")) {
                     importedAny = 1;
                 }
             }
             if (!hasHddMm && g_foundMmo2r.isO2r) {
                 if (copyFileWithProgress(g_foundMmo2r.path, PS3_ROOT_DIR "/mm.o2r",
-                                         "Copia di mm.o2r in /dev_hdd0/2ship2harkinian/mm.o2r...")) {
+                                         "Copying mm.o2r to /dev_hdd0/2ship2harkinian/mm.o2r...")) {
                     importedAny = 1;
                 }
             } else if (!hasHddMm && g_foundRom.isRom) {
                 if (copyFileWithProgress(g_foundRom.path, PS3_ROOT_DIR "/mm.z64",
-                                         "Copia ROM Majora's Mask in /dev_hdd0/2ship2harkinian/mm.z64...")) {
+                                         "Copying Majora's Mask ROM to /dev_hdd0/2ship2harkinian/mm.z64...")) {
                     snprintf(g_statusMessage, sizeof(g_statusMessage),
-                             "ROM copiata! Genera mm.o2r sul PC o copia mm.o2r su USB e premi [QUADRATO].");
+                             "ROM copied! Generate mm.o2r on PC or copy mm.o2r to USB and press [SQUARE].");
                 }
             }
             if (fileExistsSize(PS3_ROOT_DIR "/mm.o2r", &hddMmSize) &&
@@ -487,7 +514,7 @@ extern "C" int ps3UiRunMissingDataScreen(const char* reasonMsg) {
             }
             if (!importedAny && !g_foundMmo2r.isO2r) {
                 snprintf(g_statusMessage, sizeof(g_statusMessage),
-                         "Nessun file mm.o2r trovato su USB (/dev_usb000..007) o HDD.");
+                         "No mm.o2r file found on USB (/dev_usb000..007) or HDD.");
             }
         }
 
@@ -512,47 +539,47 @@ extern "C" int ps3UiRunMissingDataScreen(const char* reasonMsg) {
 
         float cy = py + 92.0f;
         ps3FontDrawTextShadow(px + 26.0f, cy, 2.0f, 0xFFFF6B6B,
-                              "ATTENZIONE: DATI DI GIOCO MANCANTI (mm.o2r)");
+                              "WARNING: MISSING GAME DATA (mm.o2r)");
         cy += 34.0f;
 
         ps3RsxDrawRect(px + 22.0f, cy, pw - 44.0f, 134.0f, 0xFF21103A);
         ps3RsxDrawRect(px + 22.0f, cy, 5.0f, 134.0f, 0xFFE6B840);
 
         char lineBuf[256];
-        snprintf(lineBuf, sizeof(lineBuf), "1) Archivio Engine (2ship.o2r): %s (%llu KB)",
-                 hasHdd2ship ? "[OK - INSTALLATO]" : (g_found2shipO2r.isCustomO2r ? "[TROVATO SU USB/USRDIR]" : "[MANCANTE]"),
+        snprintf(lineBuf, sizeof(lineBuf), "1) Engine Archive (2ship.o2r) : %s (%llu KB)",
+                 hasHdd2ship ? "[OK - INSTALLED]" : (g_found2shipO2r.isCustomO2r ? "[FOUND ON USB/USRDIR]" : "[MISSING]"),
                  (unsigned long long)(hasHdd2ship ? (hdd2shipSize / 1024) : (g_found2shipO2r.sizeBytes / 1024)));
         ps3FontDrawTextShadow(px + 40.0f, cy + 14.0f, 1.6f,
                               hasHdd2ship ? 0xFF5CE686 : 0xFFFFC857, lineBuf);
 
-        snprintf(lineBuf, sizeof(lineBuf), "2) Archivio Gioco (mm.o2r)    : %s",
-                 hasHddMm ? "[OK - INSTALLATO]" : (g_foundMmo2r.isO2r ? "[PRONTO PER IMPORTAZIONE DA USB]" : "[MANCANTE]"));
+        snprintf(lineBuf, sizeof(lineBuf), "2) Game Archive (mm.o2r)      : %s",
+                 hasHddMm ? "[OK - INSTALLED]" : (g_foundMmo2r.isO2r ? "[READY TO IMPORT FROM USB]" : "[MISSING]"));
         ps3FontDrawTextShadow(px + 40.0f, cy + 44.0f, 1.6f,
                               hasHddMm ? 0xFF5CE686 : (g_foundMmo2r.isO2r ? 0xFF5CE6FF : 0xFFFF6B6B), lineBuf);
 
-        snprintf(lineBuf, sizeof(lineBuf), "3) ROM N64 Rilevata           : %s",
-                 g_foundRom.isRom ? g_foundRom.path : "Nessuna ROM .z64/.n64/.v64 rilevata");
+        snprintf(lineBuf, sizeof(lineBuf), "3) N64 ROM Detected           : %s",
+                 g_foundRom.isRom ? g_foundRom.path : "No .z64/.n64/.v64 ROM detected");
         ps3FontDrawTextShadow(px + 40.0f, cy + 74.0f, 1.5f,
                               g_foundRom.validCrc ? 0xFF5CE686 : 0xFFC5B4E3, lineBuf);
 
         ps3FontDrawTextShadow(px + 40.0f, cy + 102.0f, 1.5f, 0xFF9BE8B8,
-                              "4) Cartella Salvataggi HDD    : /dev_hdd0/2ship2harkinian/saves/ [PRONTA]");
+                              "4) HDD Save Folder            : /dev_hdd0/2ship2harkinian/saves/ [READY]");
 
         cy += 152.0f;
         ps3FontDrawTextShadow(px + 26.0f, cy, 1.8f, 0xFFFFDF6D,
-                              "ISTRUZIONI PER L'INSTALLAZIONE DEI DATI:");
+                              "DATA INSTALLATION INSTRUCTIONS:");
         cy += 28.0f;
         ps3FontDrawTextShadow(px + 34.0f, cy, 1.55f, 0xFFEDE4FF,
-                              "- Copia il file 'mm.o2r' (generato da Majora's Mask NTSC-U 1.0 CRC 0x5354631C)");
+                              "- Copy 'mm.o2r' (generated from Majora's Mask NTSC-U 1.0 CRC 0x5354631C)");
         cy += 23.0f;
         ps3FontDrawTextShadow(px + 34.0f, cy, 1.55f, 0xFFEDE4FF,
-                              "  in /dev_hdd0/2ship2harkinian/mm.o2r via FTP/ IrisMAN / multiMAN,");
+                              "  to /dev_hdd0/2ship2harkinian/mm.o2r via FTP / IrisMAN / multiMAN,");
         cy += 23.0f;
         ps3FontDrawTextShadow(px + 34.0f, cy, 1.55f, 0xFFEDE4FF,
-                              "- OPPURE inserisci una chiavetta USB (FAT32) con 'mm.o2r' nella root");
+                              "- OR insert a FAT32 USB drive with 'mm.o2r' in the root directory");
         cy += 23.0f;
         ps3FontDrawTextShadow(px + 34.0f, cy, 1.55f, 0xFFEDE4FF,
-                              "  (/dev_usb000/mm.o2r) e premi [QUADRATO] per copiarlo automaticamente su HDD!");
+                              "  (/dev_usb000/mm.o2r) and press [SQUARE] to copy it automatically to HDD!");
 
         cy += 38.0f;
         ps3RsxDrawRect(px + 22.0f, cy, pw - 44.0f, 44.0f, 0xFF100620);
@@ -562,8 +589,8 @@ extern "C" int ps3UiRunMissingDataScreen(const char* reasonMsg) {
         float fy = py + ph - 56.0f;
         ps3RsxDrawRect(px, fy, pw, 56.0f, 0xFF240F40);
         ps3RsxDrawRect(px, fy, pw, 2.0f, 0xFFE6B840);
-        ps3FontDrawTextShadow(px + 28.0f, fy + 18.0f, 1.75f, 0xFFFFE588,
-                              "[X] Riscansiona USB/HDD    [QUADRATO] Importa da USB su HDD    [START] Esci a XMB");
+        drawFittedTextShadow(px + 28.0f, fy + 18.0f, pw - 56.0f, 1.75f, 0xFFFFE588,
+                             "[X] Rescan USB/HDD    [SQUARE] Import from USB to HDD    [START] Exit to XMB");
 
         ps3RsxEndUiFrame();
     }
@@ -584,7 +611,7 @@ extern "C" int ps3EnsureGameData(void) {
             ps3BootTrace("ps3EnsureGameData: init rsx before mm.o2r copy");
             ps3RsxInitContext();
             int copied = copyFileWithProgress(PS3_USRDIR_PATH "/mm.o2r", PS3_ROOT_DIR "/mm.o2r",
-                                              "Installazione iniziale di mm.o2r su /dev_hdd0/2ship2harkinian/mm.o2r...");
+                                              "Initial setup of mm.o2r to /dev_hdd0/2ship2harkinian/mm.o2r...");
             ps3BootTraceFmt("ps3EnsureGameData: copy result=%d", copied);
             if (!copied) {
                 unlink(PS3_ROOT_DIR "/mm.o2r");
@@ -606,15 +633,30 @@ extern "C" void ps3ConfigApplyToEngine(void) {
     auto cvars = ctx->GetConsoleVariables();
     if (cvars) {
         cvars->SetInteger("gInterpolationFPS", cfg->targetFps);
+        cvars->SetInteger("gMatchRefreshRate", 0);
         cvars->SetInteger(CVAR_TEXTURE_FILTER, cfg->texFilter);
         cvars->SetInteger(CVAR_VSYNC_ENABLED, cfg->vsyncEnabled);
+        cvars->SetInteger("gWindows.Menu", 0);
+        cvars->SetInteger(CVAR_IMGUI_CONTROLLER_NAV, 1);
     }
+}
+
+extern "C" int ps3UiIsBenMenuOpen(void) {
+    auto ctx = Ship::Context::GetRawInstance();
+    if (!ctx || !ctx->GetWindow() || !ctx->GetWindow()->GetGui()) {
+        return 0;
+    }
+    return ctx->GetWindow()->GetGui()->GetMenuOrMenubarVisible() ? 1 : 0;
 }
 
 extern "C" void ps3UiToggleBenMenu(void) {
     auto ctx = Ship::Context::GetRawInstance();
     if (!ctx || !ctx->GetWindow() || !ctx->GetWindow()->GetGui()) {
         return;
+    }
+    auto cvars = ctx->GetConsoleVariables();
+    if (cvars) {
+        cvars->SetInteger(CVAR_IMGUI_CONTROLLER_NAV, 1);
     }
     auto gui = ctx->GetWindow()->GetGui();
     if (gui->GetMenu()) {
@@ -624,6 +666,8 @@ extern "C" void ps3UiToggleBenMenu(void) {
     }
 }
 
+extern "C" void ps3RsxDumpSpikeLog(void);
+
 extern "C" void ps3TriggerImmediateSave(void) {
     ps3ConfigSave();
     SaveManager_FlushToDiskPS3();
@@ -631,12 +675,24 @@ extern "C" void ps3TriggerImmediateSave(void) {
     if (ctx && ctx->GetConfig()) {
         ctx->GetConfig()->Save();
     }
+    ps3RsxDumpSpikeLog();
     ps3InputSetRumble(0, 1, 180);
-    g_saveFeedbackTimer = 90;
+    g_saveFeedbackTimer = 120;
 }
 
 extern "C" void ps3UiOpenQuickMenu(void) {
+    Ps3PadState pad;
+    ps3InputGetState(0, &pad);
+    ps3InputConsumePressed(0);
     g_quickMenuOpen = 1;
+    if (g_quickMenuCursor < 0 || g_quickMenuCursor >= kQuickMenuNumItems) {
+        g_quickMenuCursor = 0;
+    }
+    g_qmPrevButtons = pad.buttons | PS3_BTN_SELECT;
+    g_qmIgnoreUntilRelease = pad.buttons | PS3_BTN_SELECT | PS3_BTN_L3 | PS3_BTN_R3;
+    g_qmHoldBtn = 0;
+    g_qmHoldStartUs = 0;
+    g_qmHoldLastRepeatUs = 0;
 }
 
 extern "C" int ps3UiIsQuickMenuOpen(void) {
@@ -648,26 +704,65 @@ extern "C" void ps3UiUpdateAndRenderQuickMenu(void) {
         return;
     }
 
+    ps3InputPoll();
+    uint32_t latched = ps3InputConsumePressed(0);
     Ps3PadState pad;
     ps3InputGetState(0, &pad);
     const Ps3UserConfig* cfg = ps3ConfigGet();
 
-    const int numItems = 9;
-    if ((pad.pressed & PS3_BTN_CIRCLE) || (pad.pressed & PS3_BTN_SELECT)) {
+    uint32_t cur = pad.buttons;
+    g_qmIgnoreUntilRelease &= cur;
+    uint32_t trig = ((cur & ~g_qmPrevButtons) | latched) & ~g_qmIgnoreUntilRelease;
+    g_qmPrevButtons = cur;
+
+    uint32_t navDirMask = PS3_BTN_UP | PS3_BTN_DOWN;
+    if (g_quickMenuCursor == 1 || g_quickMenuCursor == 2) {
+        navDirMask |= PS3_BTN_LEFT | PS3_BTN_RIGHT;
+    }
+    uint32_t repCand = cur & ~g_qmIgnoreUntilRelease & navDirMask;
+    if (repCand != 0u && (repCand & (repCand - 1u)) == 0u) {
+        uint64_t nowUs = ps3UiGetTimeUs();
+        if (repCand != g_qmHoldBtn) {
+            g_qmHoldBtn = repCand;
+            g_qmHoldStartUs = nowUs;
+            g_qmHoldLastRepeatUs = nowUs;
+        } else if ((nowUs - g_qmHoldStartUs) >= 380000ULL && (nowUs - g_qmHoldLastRepeatUs) >= 110000ULL) {
+            trig |= repCand;
+            g_qmHoldLastRepeatUs = nowUs;
+        }
+    } else {
+        g_qmHoldBtn = 0;
+    }
+
+    const int numItems = kQuickMenuNumItems;
+    if (trig & (PS3_BTN_CIRCLE | PS3_BTN_SELECT)) {
         ps3ConfigSave();
         g_quickMenuOpen = 0;
+        g_qmHoldBtn = 0;
+        ps3InputSuppressUntilReleased(0, cur | PS3_BTN_CIRCLE | PS3_BTN_SELECT);
         return;
     }
-    if (pad.pressed & PS3_BTN_UP) {
-        g_quickMenuCursor = (g_quickMenuCursor + numItems - 1) % numItems;
+    if (trig & PS3_BTN_START) {
+        ps3TriggerImmediateSave();
+        ps3HwRequestQuit();
+        g_quickMenuOpen = 0;
+        g_qmHoldBtn = 0;
+        return;
     }
-    if (pad.pressed & PS3_BTN_DOWN) {
-        g_quickMenuCursor = (g_quickMenuCursor + 1) % numItems;
+
+    int moveUp = (trig & PS3_BTN_UP) != 0;
+    int moveDown = (trig & PS3_BTN_DOWN) != 0;
+    if (moveUp != moveDown) {
+        g_quickMenuCursor = moveUp ? ((g_quickMenuCursor + numItems - 1) % numItems)
+                                   : ((g_quickMenuCursor + 1) % numItems);
     }
 
     int dir = 0;
-    if (pad.pressed & PS3_BTN_LEFT) dir = -1;
-    if (pad.pressed & PS3_BTN_RIGHT) dir = 1;
+    int moveLeft = (trig & PS3_BTN_LEFT) != 0;
+    int moveRight = (trig & PS3_BTN_RIGHT) != 0;
+    if (moveLeft != moveRight) {
+        dir = moveLeft ? -1 : 1;
+    }
 
     if (dir != 0) {
         switch (g_quickMenuCursor) {
@@ -703,12 +798,20 @@ extern "C" void ps3UiUpdateAndRenderQuickMenu(void) {
         }
     }
 
-    if (pad.pressed & PS3_BTN_CROSS) {
+    if (trig & PS3_BTN_CROSS) {
         switch (g_quickMenuCursor) {
             case 0:
                 ps3ConfigSave();
                 g_quickMenuOpen = 0;
+                g_qmHoldBtn = 0;
+                ps3InputSuppressUntilReleased(0, cur | PS3_BTN_CROSS);
                 return;
+            case 1:
+                ps3ConfigSetVolume((cfg->masterVolume >= 150) ? 0 : (cfg->masterVolume + 10));
+                break;
+            case 2:
+                ps3ConfigSetOverscan((cfg->overscanPercent >= 100) ? 85 : (cfg->overscanPercent + 1));
+                break;
             case 3:
                 ps3ConfigSetTexFilter((cfg->texFilter + 1) % 3);
                 ps3ConfigApplyToEngine();
@@ -726,23 +829,11 @@ extern "C" void ps3UiUpdateAndRenderQuickMenu(void) {
                 ps3ConfigSetSwapSticks(!cfg->swapSticks);
                 break;
             case 7:
-                ps3ConfigSave();
-                g_quickMenuOpen = 0;
-                ps3UiToggleBenMenu();
-                return;
-            case 8:
                 ps3TriggerImmediateSave();
                 break;
             default:
                 break;
         }
-    }
-
-    if (pad.pressed & PS3_BTN_START) {
-        ps3TriggerImmediateSave();
-        ps3HwRequestQuit();
-        g_quickMenuOpen = 0;
-        return;
     }
 
     if (g_saveFeedbackTimer > 0) {
@@ -751,56 +842,63 @@ extern "C" void ps3UiUpdateAndRenderQuickMenu(void) {
 
     float sw = (float)ps3RsxGetWidth();
     float sh = (float)ps3RsxGetHeight();
-    float mw = 760.0f;
-    float mh = 510.0f;
+    float mw = (sw >= 960.0f) ? 880.0f : (sw - 40.0f);
+    float mh = (sh >= 580.0f) ? 520.0f : (sh - 32.0f);
+    float ys = mh / 520.0f;
     float mx = (sw - mw) * 0.5f;
     float my = (sh - mh) * 0.5f;
+    float textMaxW = mw - 56.0f;
+    float hdrH = 60.0f * ys;
+    float ftrH = 46.0f * ys;
 
     ps3RsxBeginOverlay();
     ps3RsxDrawRect(0.0f, 0.0f, sw, sh, 0x9806020C);
     ps3RsxDrawRect(mx - 3.0f, my - 3.0f, mw + 6.0f, mh + 6.0f, 0xFFE6B840);
     ps3RsxDrawRect(mx, my, mw, mh, 0xF2180B2C);
-    ps3RsxDrawRect(mx, my, mw, 60.0f, 0xFF321656);
-    ps3RsxDrawRect(mx, my + 58.0f, mw, 2.0f, 0xFFE6B840);
+    ps3RsxDrawRect(mx, my, mw, hdrH, 0xFF321656);
+    ps3RsxDrawRect(mx, my + hdrH - 2.0f, mw, 2.0f, 0xFFE6B840);
 
-    ps3FontDrawTextShadow(mx + 22.0f, my + 12.0f, 2.1f, 0xFFFFDF6D,
-                          "2SHIP2HARKINIAN PS3 - MENU RAPIDO");
-    ps3FontDrawTextShadow(mx + 22.0f, my + 37.0f, 1.4f, 0xFFD7BFFF,
-                          "PORT BY theheroGAC  |  SALVATAGGI HDD: /dev_hdd0/2ship2harkinian/saves");
+    drawFittedTextShadow(mx + 22.0f, my + 12.0f * ys, mw - 44.0f, 2.1f * ys, 0xFFFFDF6D,
+                         "2SHIP2HARKINIAN PS3 - QUICK MENU");
+    drawFittedTextShadow(mx + 22.0f, my + 37.0f * ys, mw - 44.0f, 1.4f * ys, 0xFFD7BFFF,
+                         "PORT BY theheroGAC  |  HDD SAVES: /dev_hdd0/2ship2harkinian/saves");
 
-    const char* filterNames[3] = { "Three-Point (N64)", "Lineare (HD)", "Nearest (Pixel)" };
-    char items[9][128];
-    snprintf(items[0], sizeof(items[0]), "Riprendi Partita");
-    snprintf(items[1], sizeof(items[1]), "Volume Audio Master          : < %d%% >", (int)cfg->masterVolume);
-    snprintf(items[2], sizeof(items[2]), "Adattamento Schermo TV       : < %d%% >", (int)cfg->overscanPercent);
-    snprintf(items[3], sizeof(items[3]), "Filtro Texture 3D RSX        : < %s >", filterNames[cfg->texFilter % 3]);
-    snprintf(items[4], sizeof(items[4]), "Frame Rate (Interpolazione)  : < %d FPS >", (int)cfg->targetFps);
-    snprintf(items[5], sizeof(items[5]), "Sincronia Verticale (VSync)  : < %s >", cfg->vsyncEnabled ? "ON (60Hz)" : "OFF");
-    snprintf(items[6], sizeof(items[6]), "Scambia Levette Analogiche   : < %s >", cfg->swapSticks ? "SI (L<->R)" : "NO (Standard)");
-    snprintf(items[7], sizeof(items[7]), "Apri Menu Potenziamenti 2S2H (BenMenu)");
-    snprintf(items[8], sizeof(items[8]), "Salva Partita e Impostazioni su HDD Ora");
+    const char* filterNames[3] = { "Three-Point (N64)", "Linear (HD)", "Nearest (Pixel)" };
+    char items[kQuickMenuNumItems][128];
+    snprintf(items[0], sizeof(items[0]), "Resume Game");
+    snprintf(items[1], sizeof(items[1]), "Master Audio Volume         : < %d%% >", (int)cfg->masterVolume);
+    snprintf(items[2], sizeof(items[2]), "TV Screen Overscan          : < %d%% >", (int)cfg->overscanPercent);
+    snprintf(items[3], sizeof(items[3]), "RSX 3D Texture Filter       : < %s >", filterNames[cfg->texFilter % 3]);
+    snprintf(items[4], sizeof(items[4]), "Frame Rate (Interpolation)  : < %d FPS >", (int)cfg->targetFps);
+    snprintf(items[5], sizeof(items[5]), "Vertical Sync (VSync)       : < %s >", cfg->vsyncEnabled ? "ON (60Hz)" : "OFF");
+    snprintf(items[6], sizeof(items[6]), "Swap Analog Sticks          : < %s >", cfg->swapSticks ? "YES (L<->R)" : "NO (Standard)");
+    snprintf(items[7], sizeof(items[7]), "Save Game and Settings to HDD Now");
 
-    float iy = my + 78.0f;
+    float iy = my + 76.0f * ys;
+    float rowH = 34.0f * ys;
+    float rowStep = 39.0f * ys;
     for (int i = 0; i < numItems; ++i) {
         int sel = (i == g_quickMenuCursor);
         if (sel) {
-            ps3RsxDrawRect(mx + 18.0f, iy - 4.0f, mw - 36.0f, 34.0f, 0xFF472078);
-            ps3RsxDrawRect(mx + 18.0f, iy - 4.0f, 5.0f, 34.0f, 0xFFFFDF6D);
+            ps3RsxDrawRect(mx + 18.0f, iy - 4.0f * ys, mw - 36.0f, rowH, 0xFF472078);
+            ps3RsxDrawRect(mx + 18.0f, iy - 4.0f * ys, 5.0f, rowH, 0xFFFFDF6D);
         }
         uint32_t col = sel ? 0xFFFFE580 : 0xFFEAE2FF;
-        ps3FontDrawTextShadow(mx + 36.0f, iy + 5.0f, 1.65f, col, items[i]);
-        iy += 39.0f;
+        drawFittedTextShadow(mx + 36.0f, iy + 5.0f * ys, textMaxW, 1.65f * ys, col, items[i]);
+        iy += rowStep;
     }
 
     if (g_saveFeedbackTimer > 0) {
-        ps3RsxDrawRect(mx + 22.0f, my + mh - 86.0f, mw - 44.0f, 30.0f, 0xFF143D24);
-        ps3FontDrawTextShadow(mx + 36.0f, my + mh - 78.0f, 1.55f, 0xFF66FF99,
-                              "SALVATAGGIO COMPLETATO SU /dev_hdd0/2ship2harkinian/saves/!");
+        float banH = 30.0f * ys;
+        float banY = my + mh - ftrH - 42.0f * ys;
+        ps3RsxDrawRect(mx + 22.0f, banY, mw - 44.0f, banH, 0xFF143D24);
+        drawFittedTextShadow(mx + 36.0f, banY + 8.0f * ys, mw - 72.0f, 1.55f * ys, 0xFF66FF99,
+                             "SAVED SUCCESSFULLY TO /dev_hdd0/2ship2harkinian/saves/!");
     }
 
-    ps3RsxDrawRect(mx, my + mh - 46.0f, mw, 46.0f, 0xFF230E3D);
-    ps3RsxDrawRect(mx, my + mh - 46.0f, mw, 2.0f, 0xFFE6B840);
-    ps3FontDrawTextShadow(mx + 22.0f, my + mh - 30.0f, 1.5f, 0xFFFFE082,
-                          "[X] Conferma  [D-PAD] Modifica  [CERCHIO/SELECT] Chiudi  [START] Salva ed Esci");
+    ps3RsxDrawRect(mx, my + mh - ftrH, mw, ftrH, 0xFF230E3D);
+    ps3RsxDrawRect(mx, my + mh - ftrH, mw, 2.0f, 0xFFE6B840);
+    drawFittedTextShadow(mx + 22.0f, my + mh - ftrH + 16.0f * ys, mw - 44.0f, 1.45f * ys, 0xFFFFE082,
+                         "[X] Confirm  [D-PAD] Adjust  [O/SELECT] Close  [START] Save & Exit");
     ps3RsxEndOverlay();
 }

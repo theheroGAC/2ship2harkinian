@@ -56,6 +56,7 @@ typedef struct Ps3UserConfig {
 
 int ps3HwInit(void);
 void ps3HwPoll(void);
+void ps3HwPollSysutilOnly(void);
 int ps3HwShouldQuit(void);
 void ps3HwRequestQuit(void);
 void ps3HwShutdown(void);
@@ -74,6 +75,9 @@ void ps3ConfigApplyToEngine(void);
 int ps3InputInit(void);
 void ps3InputPoll(void);
 void ps3InputGetState(int port, Ps3PadState* out);
+uint32_t ps3InputConsumePressed(int port);
+void ps3InputSuppressUntilReleased(int port, uint32_t mask);
+uint32_t ps3InputGetSuppressedMask(int port);
 void ps3InputSetRumble(int port, uint8_t smallMotor, uint8_t largeMotor);
 
 int ps3AudioInit(void);
@@ -110,6 +114,7 @@ int ps3EnsureGameData(void);
 int ps3UiRunMissingDataScreen(const char* reasonMsg);
 void ps3UiOpenQuickMenu(void);
 int ps3UiIsQuickMenuOpen(void);
+int ps3UiIsBenMenuOpen(void);
 void ps3UiUpdateAndRenderQuickMenu(void);
 void ps3UiToggleBenMenu(void);
 void ps3TriggerImmediateSave(void);

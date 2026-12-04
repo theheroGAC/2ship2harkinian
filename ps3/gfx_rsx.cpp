@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <math.h>
 #include <vector>
+#include <unordered_map>
 
 #include <ppu-lv2.h>
 #include <sys/memory.h>
@@ -36,6 +37,8 @@ extern const u8 ui_fp_bin[];
 extern const u32 ui_fp_bin_size;
 void ps3BootQueryMem(unsigned long long* outTotalKb, unsigned long long* outAvailKb,
                      unsigned long long* outSbrkUsedKb, unsigned long long* outSbrkTotalKb);
+int ps3WdPopLastStall(uint32_t* outMs, uint32_t* outFrame, uint32_t* outStage,
+                      uint32_t* outA, uint32_t* outB, char* outName, size_t nameCap);
 }
 
 namespace Fast {
@@ -68,7 +71,7 @@ struct ShaderProgram {
 
 }
 
-#define RSX_CB_SIZE           0x200000
+#define RSX_CB_SIZE           0x400000
 #define RSX_HOST_SIZE         (8 * 1024 * 1024)
 #define RSX_MAX_TEXTURES      4096
 #define RSX_VTX_POOL_SIZE     (8 * 1024 * 1024)
@@ -188,11 +191,71 @@ typedef struct {
 
 static RsxFpCache g_fpCache;
 static int g_loadedVpKind = 0;
+static uint16_t g_boundAttrMask = 0xFFFFu;
+typedef struct {
+    uint8_t valid;
+    uint32_t offset;
+    uint16_t w;
+    uint16_t h;
+    uint32_t pitch;
+    uint8_t swz;
+    uint8_t remap;
+    uint8_t minF;
+    uint8_t ws;
+    uint8_t wt;
+} RsxTexUnitCache;
+static RsxTexUnitCache g_texUnitCache[2];
+static uint8_t g_bufWaitDone = 0;
+static uint8_t g_inGameStartFrame = 0;
 static uint64_t g_perfWindowStartUs = 0;
 static uint32_t g_perfWindowFrames = 0;
 static uint32_t g_perfWindowDraws = 0;
 static uint32_t g_specDraws = 0;
 static uint32_t g_fallbackDraws = 0;
+static uint32_t g_perfWindowVerts = 0;
+static uint32_t g_perfWindowTexUp = 0;
+static uint64_t g_perfWindowCpuUs = 0;
+static uint64_t g_perfWindowFlipUs = 0;
+static uint64_t g_frameStartUs = 0;
+static uint32_t g_curFrameCpuUs = 0;
+static uint32_t g_curFrameTexUp = 0;
+static uint32_t g_vtxWrapCount = 0;
+static uint32_t g_fpWrapCount = 0;
+static uint64_t g_prevFlipDoneUs = 0;
+static uint32_t g_toFifo = 0;
+static uint32_t g_toLbl = 0;
+static uint32_t g_toFlip = 0;
+static uint32_t g_toIdle = 0;
+static uint32_t g_flipErr = 0;
+
+typedef struct {
+    uint32_t frame;
+    uint32_t deltaUs;
+    uint32_t cpuUs;
+    uint32_t flipUs;
+    uint32_t draws;
+    uint32_t stage;
+    uint16_t texUp;
+    uint16_t wraps;
+    uint16_t vtxWraps;
+    uint16_t fpWraps;
+    char name[24];
+} RsxSpikeEntry;
+
+static RsxSpikeEntry g_spikeRing[32];
+static uint32_t g_spikeTotal = 0;
+static uint32_t g_spikeDumped = 0;
+
+static void rsxAppendUsbLog(const char* line) {
+    if (!line) {
+        return;
+    }
+    FILE* f = fopen("/dev_usb000/2ship_log.txt", "a");
+    if (f) {
+        fprintf(f, "%s\n", line);
+        fclose(f);
+    }
+}
 
 static inline uint64_t rsxGetTimeUs(void) {
     u64 sec = 0, nsec = 0;
@@ -234,7 +297,23 @@ static int g_activeTile = 0;
 static uint32_t g_boundTex[2] = { 0, 0 };
 static Fast::FilteringMode g_filterMode = Fast::FILTER_THREE_POINT;
 
+struct RsxShaderKey {
+    uint64_t id0;
+    uint64_t id1;
+    bool operator==(const RsxShaderKey& o) const {
+        return id0 == o.id0 && id1 == o.id1;
+    }
+};
+
+struct RsxShaderKeyHash {
+    size_t operator()(const RsxShaderKey& k) const {
+        return (size_t)(k.id0 ^ (k.id1 * 11400714819323198485ULL));
+    }
+};
+
 static std::vector<Fast::ShaderProgram*> g_shaderPool;
+static std::unordered_map<RsxShaderKey, Fast::ShaderProgram*, RsxShaderKeyHash> g_shaderMap;
+static Fast::ShaderProgram* g_shaderMru[2] = { NULL, NULL };
 static Fast::ShaderProgram* g_curShader = NULL;
 static std::vector<RsxFramebuffer> g_framebuffers;
 static int g_activeFbId = 0;
@@ -294,12 +373,7 @@ static inline bool rsxIsScreenFb(int fbId) {
 }
 
 static inline void rsxWriteWords(void* dst, const void* src, uint32_t bytes) {
-    volatile uint32_t* d = (volatile uint32_t*)dst;
-    const uint32_t* s = (const uint32_t*)src;
-    uint32_t words = bytes >> 2;
-    for (uint32_t i = 0; i < words; ++i) {
-        d[i] = s[i];
-    }
+    memcpy(dst, src, bytes);
     __asm__ __volatile__("eieio" ::: "memory");
 }
 
@@ -364,21 +438,23 @@ static void ps3RsxEnsureFifoSpace(uint32_t minBytes) {
     __asm__ __volatile__("sync" ::: "memory");
     ctrl->put = curOff;
     __asm__ __volatile__("eieio" ::: "memory");
+    ps3WdSet(46, g_fifoWraps, minBytes, "RSX_FifoWait");
 
     uint32_t waits1 = 0;
     while (ctrl->get != curOff) {
         if ((waits1 & 63u) == 0u) {
-            ps3HwPoll();
+            ps3HwPollSysutilOnly();
             if (ps3HwShouldQuit()) {
                 break;
             }
         }
         if (++waits1 > 50000u) {
-            ps3BootTraceFmt("rsx: fifo flush timeout w=%u get=0x%x cur=0x%x",
-                            (unsigned)g_fifoWraps, (unsigned)ctrl->get, (unsigned)curOff);
+            g_toFifo++;
             break;
         }
-        usleep(50);
+        if (waits1 >= 64u) {
+            usleep(50);
+        }
     }
 
     volatile uint32_t* jumpSlot = (volatile uint32_t*)cur;
@@ -390,22 +466,23 @@ static void ps3RsxEnsureFifoSpace(uint32_t minBytes) {
     uint32_t waits2 = 0;
     while (ctrl->get != begOff) {
         if ((waits2 & 63u) == 0u) {
-            ps3HwPoll();
+            ps3HwPollSysutilOnly();
             if (ps3HwShouldQuit()) {
                 break;
             }
         }
         if (++waits2 > 50000u) {
-            ps3BootTraceFmt("rsx: fifo jump timeout w=%u get=0x%x beg=0x%x",
-                            (unsigned)g_fifoWraps, (unsigned)ctrl->get, (unsigned)begOff);
+            g_toFifo++;
             break;
         }
-        usleep(50);
+        if (waits2 >= 64u) {
+            usleep(50);
+        }
     }
 
     g_gcmCtx->current = g_gcmCtx->begin;
     g_fifoWraps++;
-    if (g_fifoWraps <= 3u || g_fifoWraps >= 37u || (g_fifoWraps % 10u) == 0u || waits1 > 2000u) {
+    if (g_fifoWraps <= 3u) {
         ps3BootTraceFmt("rsx: fifo wrap #%u ok w1=%u w2=%u beg=0x%x cur=0x%x",
                         (unsigned)g_fifoWraps, (unsigned)waits1, (unsigned)waits2,
                         (unsigned)begOff, (unsigned)curOff);
@@ -414,6 +491,7 @@ static void ps3RsxEnsureFifoSpace(uint32_t minBytes) {
 
 static void rsxWaitIdle(void) {
     static uint32_t s_syncVal = 100;
+    ps3WdSet(43, g_frameCount, s_syncVal, "RSX_WaitIdle");
     ps3RsxEnsureFifoSpace(4096);
     volatile uint32_t* label = gcmGetLabelAddress(RSX_FRAME_LABEL_ID + 1);
     s_syncVal++;
@@ -422,15 +500,12 @@ static void rsxWaitIdle(void) {
     uint32_t waits = 0;
     while (*label != s_syncVal) {
         if (++waits > 100000u) {
-            static int s_idleTo = 0;
-            if (s_idleTo < 5) {
-                s_idleTo++;
-                ps3BootTraceFmt("rsx: waitIdle timeout f=%u lbl=%u exp=%u",
-                                (unsigned)g_frameCount, (unsigned)*label, (unsigned)s_syncVal);
-            }
+            g_toIdle++;
             break;
         }
-        usleep(10);
+        if (waits >= 64u) {
+            usleep(10);
+        }
     }
 }
 
@@ -978,6 +1053,31 @@ void ps3RsxInitContext(void) {
     ps3HwLog("boot: rsx ready");
 }
 
+static void rsxInvalidateTexUnitCache(void) {
+    g_texUnitCache[0].valid = 0;
+    g_texUnitCache[1].valid = 0;
+}
+
+static void rsxWaitForPrevFrameLabel(void) {
+    if (g_frameCount > 1u && !g_bufWaitDone && g_frameLabel) {
+        uint32_t waitTarget = g_frameCount - 1u;
+        uint32_t labelWaits = 0;
+        if ((int32_t)(*g_frameLabel - waitTarget) < 0) {
+            ps3WdSet(47, g_frameCount, waitTarget, "RSX_LabelWait");
+        }
+        while ((int32_t)(*g_frameLabel - waitTarget) < 0) {
+            if (++labelWaits > 5000u) {
+                g_toLbl++;
+                break;
+            }
+            if (labelWaits >= 256u) {
+                usleep(50);
+            }
+        }
+    }
+    g_bufWaitDone = 1;
+}
+
 void ps3RsxFlipNow(void) {
     if (!g_rsxReady) {
         return;
@@ -986,28 +1086,30 @@ void ps3RsxFlipNow(void) {
     ps3WdBeat(g_frameCount);
     ps3WdSet(42, g_frameCount, g_curFb, "RSX_FlipNow");
     int traceFirst = (g_frameCount <= 3);
+    uint64_t flipEnterUs = rsxGetTimeUs();
     ps3RsxEnsureFifoSpace(4096);
     if (traceFirst) ps3BootTraceFmt("rsx: flip%u label+flush", (unsigned)g_frameCount);
     rsxSetWriteBackendLabel(g_gcmCtx, RSX_FRAME_LABEL_ID, g_frameCount);
     rsxFlushBuffer(g_gcmCtx);
     if (traceFirst) ps3BootTraceFmt("rsx: flip%u wait status", (unsigned)g_frameCount);
     uint32_t flipWaits = 0;
+    if (gcmGetFlipStatus() != 0) {
+        ps3WdSet(48, g_frameCount, g_curFb, "RSX_FlipStatus");
+    }
     while (gcmGetFlipStatus() != 0) {
         if ((flipWaits & 63u) == 0) {
-            ps3HwPoll();
+            ps3HwPollSysutilOnly();
             if (ps3HwShouldQuit()) {
                 break;
             }
         }
-        if (++flipWaits > 2500u) {
-            static int s_flipTimeouts = 0;
-            if (s_flipTimeouts < 10) {
-                s_flipTimeouts++;
-                ps3BootTraceFmt("rsx: flip status timeout frame=%u", (unsigned)g_frameCount);
-            }
+        if (++flipWaits > 5000u) {
+            g_toFlip++;
             break;
         }
-        usleep(100);
+        if (flipWaits >= 128u) {
+            usleep(50);
+        }
     }
     if (g_frameCount == 1u || g_frameCount == 30u || g_frameCount == 120u || g_frameCount == 180u) {
         rsxProbeFramebuffer(g_frameCount);
@@ -1015,28 +1117,78 @@ void ps3RsxFlipNow(void) {
     ps3RsxEnsureFifoSpace(8192);
     if (traceFirst) ps3BootTraceFmt("rsx: flip%u gcmSetFlip fb=%u waits=%u", (unsigned)g_frameCount, (unsigned)g_curFb, (unsigned)flipWaits);
     gcmResetFlipStatus();
-    gcmSetFlip(g_gcmCtx, g_curFb);
-    rsxFlushBuffer(g_gcmCtx);
-    gcmSetWaitFlip(g_gcmCtx);
+    if (gcmSetFlip(g_gcmCtx, g_curFb) == 0) {
+        rsxFlushBuffer(g_gcmCtx);
+        gcmSetWaitFlip(g_gcmCtx);
+    } else {
+        g_flipErr++;
+    }
+    uint64_t flipDoneUs = rsxGetTimeUs();
+    uint64_t flipDurUs = flipDoneUs - flipEnterUs;
+    g_perfWindowFlipUs += flipDurUs;
+    uint32_t wdMs = 0, wdF = 0, wdSt = 0, wdA = 0, wdB = 0;
+    char wdName[48];
+    wdName[0] = '\0';
+    int hasWdStall = ps3WdPopLastStall(&wdMs, &wdF, &wdSt, &wdA, &wdB, wdName, sizeof(wdName));
+    if (g_frameCount > 120u && g_prevFlipDoneUs != 0ULL) {
+        uint64_t dtUs = flipDoneUs - g_prevFlipDoneUs;
+        int tfps = ps3ConfigGet()->targetFps;
+        uint64_t spikeThreshUs = (tfps >= 55) ? 42000ULL : ((tfps >= 28) ? 55000ULL : 75000ULL);
+        if (dtUs >= spikeThreshUs) {
+            RsxSpikeEntry& s = g_spikeRing[g_spikeTotal & 31u];
+            s.frame = g_frameCount;
+            s.deltaUs = (uint32_t)((dtUs > 9999999ULL) ? 9999999ULL : dtUs);
+            s.cpuUs = g_curFrameCpuUs;
+            s.flipUs = (uint32_t)((flipDurUs > 9999999ULL) ? 9999999ULL : flipDurUs);
+            s.draws = g_drawsThisFrame;
+            s.stage = wdSt;
+            s.texUp = (uint16_t)(g_curFrameTexUp > 65535u ? 65535u : g_curFrameTexUp);
+            s.wraps = (uint16_t)(g_fifoWraps & 0xFFFFu);
+            s.vtxWraps = (uint16_t)(g_vtxWrapCount & 0xFFFFu);
+            s.fpWraps = (uint16_t)(g_fpWrapCount & 0xFFFFu);
+            snprintf(s.name, sizeof(s.name), "%s", wdName[0] ? wdName : "Frame");
+            g_spikeTotal++;
+        }
+        if ((hasWdStall && wdMs >= 180u) || dtUs >= 180000ULL) {
+            static int s_stallLogCount = 0;
+            if (s_stallLogCount < 24) {
+                s_stallLogCount++;
+                uint32_t dispMs = hasWdStall ? wdMs : (uint32_t)(dtUs / 1000ULL);
+                char msg[192];
+                snprintf(msg, sizeof(msg),
+                         "stall#%d ms=%u f=%u st=%u(%s) cpu=%ums flip=%ums dr=%u tex=%u to=%u/%u/%u/%u/%u",
+                         s_stallLogCount, (unsigned)dispMs,
+                         (unsigned)(hasWdStall ? wdF : g_frameCount),
+                         (unsigned)wdSt, wdName[0] ? wdName : "Flip",
+                         (unsigned)(g_curFrameCpuUs / 1000u), (unsigned)(flipDurUs / 1000ULL),
+                         (unsigned)g_drawsThisFrame, (unsigned)g_curFrameTexUp,
+                         (unsigned)g_toFifo, (unsigned)g_toLbl, (unsigned)g_toFlip,
+                         (unsigned)g_toIdle, (unsigned)g_flipErr);
+                ps3BootTrace(msg);
+                rsxAppendUsbLog(msg);
+            }
+        }
+    } else if (hasWdStall && wdMs >= 180u) {
+        static int s_initStallLogs = 0;
+        if (s_initStallLogs < 12) {
+            s_initStallLogs++;
+            char msg[192];
+            snprintf(msg, sizeof(msg),
+                     "stall_init#%d ms=%u f=%u st=%u(%s) to=%u/%u/%u/%u/%u",
+                     s_initStallLogs, (unsigned)wdMs, (unsigned)wdF,
+                     (unsigned)wdSt, wdName[0] ? wdName : "Init",
+                     (unsigned)g_toFifo, (unsigned)g_toLbl, (unsigned)g_toFlip,
+                     (unsigned)g_toIdle, (unsigned)g_flipErr);
+            ps3BootTrace(msg);
+            rsxAppendUsbLog(msg);
+        }
+    }
+    g_prevFlipDoneUs = flipDoneUs;
     ps3WdSet(49, g_frameCount, flipWaits, "RSX_FlipDone");
     g_curFb ^= 1;
-
-    if (g_frameCount > 1) {
-        uint32_t waitTarget = g_frameCount - 1;
-        uint32_t labelWaits = 0;
-        while ((int32_t)(*g_frameLabel - waitTarget) < 0) {
-            if (++labelWaits > 5000u) {
-                static int s_labelTimeouts = 0;
-                if (s_labelTimeouts < 10) {
-                    s_labelTimeouts++;
-                    ps3BootTraceFmt("rsx: label timeout f=%u target=%u cur=%u ref=0x%x",
-                                    (unsigned)g_frameCount, (unsigned)waitTarget,
-                                    (unsigned)*g_frameLabel, (unsigned)gcmGetControlRegister()->ref);
-                }
-                break;
-            }
-            usleep(50);
-        }
+    g_bufWaitDone = 0;
+    if (!g_inGameStartFrame) {
+        rsxWaitForPrevFrameLabel();
     }
     rsxCollectDeferredFrees(0);
     uint32_t frameDraws = g_drawsThisFrame;
@@ -1052,22 +1204,33 @@ void ps3RsxFlipNow(void) {
     g_perfWindowFrames++;
     g_perfWindowDraws += frameDraws;
     uint64_t elapsedUs = nowUs - g_perfWindowStartUs;
-    if (g_perfWindowFrames >= 30u || (traceFirst && g_frameCount == 3u)) {
+    if (g_frameCount <= 360u && (g_perfWindowFrames >= 30u || (traceFirst && g_frameCount == 3u))) {
         uint32_t fpsX10 = (elapsedUs > 0) ? (uint32_t)(((uint64_t)g_perfWindowFrames * 10000000ULL) / elapsedUs) : 0u;
         uint32_t avgMsX10 = (g_perfWindowFrames > 0) ? (uint32_t)((elapsedUs / 100ULL) / g_perfWindowFrames) : 0u;
         uint32_t avgDraws = (g_perfWindowFrames > 0) ? (g_perfWindowDraws / g_perfWindowFrames) : frameDraws;
+        uint32_t cpuMsX10 = (g_perfWindowFrames > 0) ? (uint32_t)((g_perfWindowCpuUs / 100ULL) / g_perfWindowFrames) : 0u;
+        uint32_t flipMsX10 = (g_perfWindowFrames > 0) ? (uint32_t)((g_perfWindowFlipUs / 100ULL) / g_perfWindowFrames) : 0u;
+        uint32_t avgVerts = (g_perfWindowFrames > 0) ? (g_perfWindowVerts / g_perfWindowFrames) : 0u;
+        uint32_t avgTexUp = (g_perfWindowFrames > 0) ? (g_perfWindowTexUp / g_perfWindowFrames) : 0u;
         unsigned long long availKb = 0, sbrkUsed = 0, sbrkTot = 0;
         ps3BootQueryMem(NULL, &availKb, &sbrkUsed, &sbrkTot);
-        ps3BootTraceFmt("rsx: perf f=%u fps=%u.%u avgMs=%u.%u draws=%u spec=%u fb=%u wraps=%u sh=%u sbrk=%llu/%llu",
+        ps3BootTraceFmt("rsx: perf f=%u fps=%u.%u avgMs=%u.%u cpu=%u.%u flip=%u.%u draws=%u verts=%u texUp=%u spec=%u fb=%u wraps=%u sh=%u sbrk=%llu/%llu",
                         (unsigned)g_frameCount,
                         (unsigned)(fpsX10 / 10u), (unsigned)(fpsX10 % 10u),
                         (unsigned)(avgMsX10 / 10u), (unsigned)(avgMsX10 % 10u),
-                        (unsigned)avgDraws, (unsigned)g_specDraws, (unsigned)g_fallbackDraws,
+                        (unsigned)(cpuMsX10 / 10u), (unsigned)(cpuMsX10 % 10u),
+                        (unsigned)(flipMsX10 / 10u), (unsigned)(flipMsX10 % 10u),
+                        (unsigned)avgDraws, (unsigned)avgVerts, (unsigned)avgTexUp,
+                        (unsigned)g_specDraws, (unsigned)g_fallbackDraws,
                         (unsigned)g_fifoWraps, (unsigned)g_shaderPool.size(),
                         sbrkUsed, sbrkTot);
         g_perfWindowStartUs = nowUs;
         g_perfWindowFrames = 0;
         g_perfWindowDraws = 0;
+        g_perfWindowVerts = 0;
+        g_perfWindowTexUp = 0;
+        g_perfWindowCpuUs = 0;
+        g_perfWindowFlipUs = 0;
         g_specDraws = 0;
         g_fallbackDraws = 0;
     }
@@ -1104,6 +1267,7 @@ extern "C" void ps3RsxSetTexFilterOverride(int mode) {
     if (mode == 0) g_filterMode = Fast::FILTER_THREE_POINT;
     else if (mode == 1) g_filterMode = Fast::FILTER_LINEAR;
     else g_filterMode = Fast::FILTER_NONE;
+    rsxInvalidateTexUnitCache();
 }
 
 extern "C" uint32_t ps3RsxUploadRgbaTexture(const uint8_t* rgba, uint16_t w, uint16_t h, uint32_t* outPitch) {
@@ -1138,6 +1302,8 @@ static void rsxSetupUiPipeline(void) {
 
     rsxLoadVertexProgram(g_gcmCtx, g_uiVp, g_uiVpUcode);
     g_loadedVpKind = 2;
+    g_boundAttrMask = 0xFFFFu;
+    rsxInvalidateTexUnitCache();
     float w = (float)g_displayWidth;
     float h = (float)g_displayHeight;
     alignas(16) float mvp[4][4] = {
@@ -1171,6 +1337,8 @@ extern "C" void ps3RsxBeginUiFrame(uint32_t clearColorArgb) {
     if (!g_rsxReady || !g_gcmCtx) {
         return;
     }
+    g_inGameStartFrame = 0;
+    rsxWaitForPrevFrameLabel();
     ps3RsxEnsureFifoSpace(8192);
     static int s_uiBeginOnce = 0;
     int tr = !s_uiBeginOnce;
@@ -1294,6 +1462,37 @@ void ps3RsxRenderImGuiDrawData(ImDrawData* drawData) {
         return;
     }
 
+    ImVec2 clipOff = drawData->DisplayPos;
+    ImVec2 clipScale = drawData->FramebufferScale;
+    bool hasVisibleCmd = false;
+    for (int n = 0; n < drawData->CmdListsCount && !hasVisibleCmd; ++n) {
+        const ImDrawList* cmdList = drawData->CmdLists[n];
+        for (int cmdIdx = 0; cmdIdx < cmdList->CmdBuffer.Size; ++cmdIdx) {
+            const ImDrawCmd* pcmd = &cmdList->CmdBuffer[cmdIdx];
+            if (pcmd->UserCallback != NULL) {
+                hasVisibleCmd = true;
+                break;
+            }
+            if (pcmd->ElemCount > 0) {
+                float x0 = (pcmd->ClipRect.x - clipOff.x) * clipScale.x;
+                float y0 = (pcmd->ClipRect.y - clipOff.y) * clipScale.y;
+                float x1 = (pcmd->ClipRect.z - clipOff.x) * clipScale.x;
+                float y1 = (pcmd->ClipRect.w - clipOff.y) * clipScale.y;
+                if (x0 < 0.0f) x0 = 0.0f;
+                if (y0 < 0.0f) y0 = 0.0f;
+                if (x1 > (float)g_displayWidth) x1 = (float)g_displayWidth;
+                if (y1 > (float)g_displayHeight) y1 = (float)g_displayHeight;
+                if (x1 > x0 && y1 > y0) {
+                    hasVisibleCmd = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!hasVisibleCmd) {
+        return;
+    }
+
     static int s_imguiOnce = 0;
     if (!s_imguiOnce) {
         s_imguiOnce = 1;
@@ -1302,9 +1501,6 @@ void ps3RsxRenderImGuiDrawData(ImDrawData* drawData) {
     }
 
     rsxSetupUiPipeline();
-
-    ImVec2 clipOff = drawData->DisplayPos;
-    ImVec2 clipScale = drawData->FramebufferScale;
 
     for (int n = 0; n < drawData->CmdListsCount; ++n) {
         const ImDrawList* cmdList = drawData->CmdLists[n];
@@ -2060,7 +2256,7 @@ static void rsxCompileSpecializedFp(Fast::ShaderProgram* prg) {
     }
 
     static int s_specLogs = 0;
-    if (s_specLogs < 64) {
+    if (g_frameCount <= 120u && s_specLogs < 16) {
         s_specLogs++;
         ps3BootTraceFmt("shader: #%d id0=0x%llx id1=0x%llx qw=%u regs=%u ctrl=0x%x tc=0x%x dyn=%d st=0x%x f=%u",
                         s_specLogs, (unsigned long long)prg->shader_id0,
@@ -2073,7 +2269,9 @@ static void rsxCompileSpecializedFp(Fast::ShaderProgram* prg) {
 }
 
 void GfxRenderingAPIRSX::ClearShaderCache() {
-    ps3BootTraceFmt("rsx: clearShaderCache f=%u n=%u", (unsigned)g_frameCount, (unsigned)g_shaderPool.size());
+    if (g_frameCount <= 120u) {
+        ps3BootTraceFmt("rsx: clearShaderCache f=%u n=%u", (unsigned)g_frameCount, (unsigned)g_shaderPool.size());
+    }
     for (auto* prg : g_shaderPool) {
         if (prg->staticFpPtr) {
             rsxDeferredFree(prg->staticFpPtr, g_frameCount + 1u);
@@ -2084,6 +2282,9 @@ void GfxRenderingAPIRSX::ClearShaderCache() {
         delete prg;
     }
     g_shaderPool.clear();
+    g_shaderMap.clear();
+    g_shaderMru[0] = NULL;
+    g_shaderMru[1] = NULL;
     g_curShader = NULL;
     g_fpCache.valid = 0;
 }
@@ -2131,15 +2332,28 @@ ShaderProgram* GfxRenderingAPIRSX::CreateAndLoadNewShader(uint64_t shaderId0, ui
     rsxCompileSpecializedFp(prg);
 
     g_shaderPool.push_back(prg);
+    g_shaderMap[{ shaderId0, shaderId1 }] = prg;
+    g_shaderMru[1] = g_shaderMru[0];
+    g_shaderMru[0] = prg;
     g_curShader = prg;
     return prg;
 }
 
 ShaderProgram* GfxRenderingAPIRSX::LookupShader(uint64_t shaderId0, uint64_t shaderId1) {
-    for (auto* prg : g_shaderPool) {
-        if (prg->shader_id0 == shaderId0 && prg->shader_id1 == shaderId1) {
-            return prg;
-        }
+    if (g_shaderMru[0] && g_shaderMru[0]->shader_id0 == shaderId0 && g_shaderMru[0]->shader_id1 == shaderId1) {
+        return g_shaderMru[0];
+    }
+    if (g_shaderMru[1] && g_shaderMru[1]->shader_id0 == shaderId0 && g_shaderMru[1]->shader_id1 == shaderId1) {
+        Fast::ShaderProgram* hit = g_shaderMru[1];
+        g_shaderMru[1] = g_shaderMru[0];
+        g_shaderMru[0] = hit;
+        return hit;
+    }
+    auto it = g_shaderMap.find({ shaderId0, shaderId1 });
+    if (it != g_shaderMap.end()) {
+        g_shaderMru[1] = g_shaderMru[0];
+        g_shaderMru[0] = it->second;
+        return it->second;
     }
     return nullptr;
 }
@@ -2281,24 +2495,62 @@ void GfxRenderingAPIRSX::UploadTexture(const uint8_t* rgba32Buf, uint32_t width,
     if (!tex) {
         return;
     }
+    g_perfWindowTexUp++;
+    g_curFrameTexUp++;
 
     if (swizzle) {
+        static uint32_t s_mortonEven[256];
+        static int s_mortonLutReady = 0;
+        if (!s_mortonLutReady) {
+            for (uint32_t v = 0; v < 256u; ++v) {
+                uint32_t m = 0u;
+                for (uint32_t b = 0; b < 8u; ++b) {
+                    m |= ((v >> b) & 1u) << (2u * b);
+                }
+                s_mortonEven[v] = m;
+            }
+            s_mortonLutReady = 1;
+        }
         uint32_t numPx = width * height;
         uint32_t logW = rsxLog2Pow2(width);
         uint32_t logH = rsxLog2Pow2(height);
+        uint32_t minBits = (logW < logH) ? logW : logH;
+        uint32_t minMask = (1u << minBits) - 1u;
         const uint32_t* srcPx = (const uint32_t*)rgba32Buf;
         if (numPx <= 65536u) {
             static std::vector<uint32_t> s_swzScratch;
             if (s_swzScratch.size() < numPx) {
                 s_swzScratch.resize(numPx);
             }
-            for (uint32_t y = 0; y < height; ++y) {
-                uint32_t rowOff = y * width;
-                for (uint32_t x = 0; x < width; ++x) {
-                    s_swzScratch[rsxMortonIndex2D(x, y, logW, logH)] = srcPx[rowOff + x];
+            uint32_t* dstBuf = s_swzScratch.data();
+            if (width <= 256u && height <= 256u) {
+                if (logW == minBits) {
+                    for (uint32_t y = 0; y < height; ++y) {
+                        uint32_t rowOff = y * width;
+                        uint32_t yBits = (s_mortonEven[y & minMask] << 1u) | ((y >> minBits) << (2u * minBits));
+                        for (uint32_t x = 0; x < width; ++x) {
+                            dstBuf[yBits | s_mortonEven[x]] = srcPx[rowOff + x];
+                        }
+                    }
+                } else {
+                    for (uint32_t y = 0; y < height; ++y) {
+                        uint32_t rowOff = y * width;
+                        uint32_t yBits = (s_mortonEven[y] << 1u);
+                        for (uint32_t x = 0; x < width; ++x) {
+                            uint32_t xBits = s_mortonEven[x & minMask] | ((x >> minBits) << (2u * minBits));
+                            dstBuf[yBits | xBits] = srcPx[rowOff + x];
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t y = 0; y < height; ++y) {
+                    uint32_t rowOff = y * width;
+                    for (uint32_t x = 0; x < width; ++x) {
+                        dstBuf[rsxMortonIndex2D(x, y, logW, logH)] = srcPx[rowOff + x];
+                    }
                 }
             }
-            rsxWriteWords(tex->vramPtr, s_swzScratch.data(), totalBytes);
+            rsxWriteWords(tex->vramPtr, dstBuf, totalBytes);
         } else {
             volatile uint32_t* dstPx = (volatile uint32_t*)tex->vramPtr;
             for (uint32_t y = 0; y < height; ++y) {
@@ -2319,6 +2571,7 @@ void GfxRenderingAPIRSX::UploadTexture(const uint8_t* rgba32Buf, uint32_t width,
     }
     ps3RsxEnsureFifoSpace(4096);
     rsxInvalidateTextureCache(g_gcmCtx, GCM_INVALIDATE_TEXTURE);
+    rsxInvalidateTexUnitCache();
 }
 
 void ps3RsxUploadAlpha8Texture(uint32_t texId, const uint8_t* alphaPixels, uint32_t width, uint32_t height) {
@@ -2592,6 +2845,7 @@ void GfxRenderingAPIRSX::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
         numVerts = (uint32_t)(activeTris * 3u);
     }
 
+    g_perfWindowVerts += numVerts;
     ps3WdSet(40, g_frameCount, g_drawsThisFrame, "RSX_DrawTri");
     static int s_first3dDraw = 0;
     if (!s_first3dDraw) {
@@ -2633,52 +2887,58 @@ void GfxRenderingAPIRSX::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
     static int s_largeVertLog = 0;
     if (!s_largeVertLog && numVerts > 2046u) {
         s_largeVertLog = 1;
-        ps3BootTraceFmt("rsx: large draw f=%u verts=%u", (unsigned)g_frameCount, (unsigned)numVerts);
+        if (g_frameCount <= 120u) {
+            ps3BootTraceFmt("rsx: large draw f=%u verts=%u", (unsigned)g_frameCount, (unsigned)numVerts);
+        }
     }
     uint32_t strideBytes = floatsPerVert * sizeof(float);
     uint32_t totalBytes = (uint32_t)(activeLen * sizeof(float));
 
     uint32_t alignedPos = (g_vtxPoolPos + 63u) & ~63u;
     if (alignedPos + totalBytes > RSX_VTX_POOL_SIZE) {
+        g_vtxWrapCount++;
         static int s_vtxWraps = 0;
-        if (s_vtxWraps < 2) {
+        if (g_frameCount <= 120u && s_vtxWraps < 2) {
             s_vtxWraps++;
             ps3BootTraceFmt("rsx: vtx wrap #%d f=%u pos=%u add=%u",
                             s_vtxWraps, (unsigned)g_frameCount, (unsigned)alignedPos, (unsigned)totalBytes);
         }
         rsxWaitIdle();
         alignedPos = 0;
+        rsxInvalidateVertexCache(g_gcmCtx);
     }
     uint8_t* dstVtx = g_vtxPool[g_curFb] + alignedPos;
     uint32_t vtxOffset = g_vtxPoolBaseOffset[g_curFb] + alignedPos;
     g_vtxPoolPos = alignedPos + totalBytes;
 
     rsxWriteWords(dstVtx, activeVbo, totalBytes);
-    rsxInvalidateVertexCache(g_gcmCtx);
 
     if (g_loadedVpKind != 1) {
         rsxLoadVertexProgram(g_gcmCtx, g_f3dVp, g_f3dVpUcode);
         g_loadedVpKind = 1;
     }
 
-    for (int attr = 0; attr < 16; ++attr) {
-        rsxBindVertexArrayAttrib(g_gcmCtx, attr, 0, 0, 0, 0, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-    }
-
+    uint16_t curAttrMask = 0x0001u;
     uint32_t curOff = 0;
     rsxBindVertexArrayAttrib(g_gcmCtx, 0, 0, vtxOffset + curOff, strideBytes, 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     curOff += 4 * sizeof(float);
 
     for (int t = 0; t < 2; ++t) {
         if (g_curShader->cc.usedTextures[t]) {
-            rsxBindVertexArrayAttrib(g_gcmCtx, (t == 0) ? 1 : 4, 0, vtxOffset + curOff, strideBytes, 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+            int uvAttr = (t == 0) ? 1 : 4;
+            rsxBindVertexArrayAttrib(g_gcmCtx, uvAttr, 0, vtxOffset + curOff, strideBytes, 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+            curAttrMask |= (uint16_t)(1u << uvAttr);
             curOff += 2 * sizeof(float);
             if (g_curShader->cc.clamp[t][0]) {
-                rsxBindVertexArrayAttrib(g_gcmCtx, (t == 0) ? 2 : 5, 0, vtxOffset + curOff, strideBytes, 1, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+                int sAttr = (t == 0) ? 2 : 5;
+                rsxBindVertexArrayAttrib(g_gcmCtx, sAttr, 0, vtxOffset + curOff, strideBytes, 1, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+                curAttrMask |= (uint16_t)(1u << sAttr);
                 curOff += 1 * sizeof(float);
             }
             if (g_curShader->cc.clamp[t][1]) {
-                rsxBindVertexArrayAttrib(g_gcmCtx, (t == 0) ? 3 : 6, 0, vtxOffset + curOff, strideBytes, 1, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+                int tAttr = (t == 0) ? 3 : 6;
+                rsxBindVertexArrayAttrib(g_gcmCtx, tAttr, 0, vtxOffset + curOff, strideBytes, 1, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+                curAttrMask |= (uint16_t)(1u << tAttr);
                 curOff += 1 * sizeof(float);
             }
         }
@@ -2686,6 +2946,7 @@ void GfxRenderingAPIRSX::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
 
     if (g_curShader->cc.opt_fog) {
         rsxBindVertexArrayAttrib(g_gcmCtx, 7, 0, vtxOffset + curOff, strideBytes, 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+        curAttrMask |= (uint16_t)(1u << 7);
         curOff += 4 * sizeof(float);
     }
 
@@ -2701,9 +2962,22 @@ void GfxRenderingAPIRSX::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
 
     int comps = g_curShader->cc.opt_alpha ? 4 : 3;
     for (int i = 0; i < (int)g_curShader->num_inputs && i < 7; ++i) {
-        rsxBindVertexArrayAttrib(g_gcmCtx, 9 + i, 0, vtxOffset + curOff, strideBytes, comps, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+        int inAttr = 9 + i;
+        rsxBindVertexArrayAttrib(g_gcmCtx, inAttr, 0, vtxOffset + curOff, strideBytes, comps, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+        curAttrMask |= (uint16_t)(1u << inAttr);
         curOff += comps * sizeof(float);
     }
+
+    uint16_t toClearMask = g_boundAttrMask & (uint16_t)~curAttrMask;
+    if (toClearMask != 0u) {
+        for (int attr = 1; attr < 16; ++attr) {
+            if (toClearMask & (1u << attr)) {
+                rsxBindVertexArrayAttrib(g_gcmCtx, attr, 0, 0, 0, 0, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+            }
+        }
+    }
+    g_boundAttrMask = curAttrMask;
+
     static int s_drawTrace = 0;
     if (s_drawTrace < 4) {
         s_drawTrace++;
@@ -2736,32 +3010,59 @@ void GfxRenderingAPIRSX::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
         texInfo[t][2] = valid ? (float)rt->height : 1.0f;
         texInfo[t][3] = 0.0f;
 
+        if (!valid && g_texUnitCache[t].valid) {
+            continue;
+        }
+
         bool useSwz = valid && (rt->isSwizzled != 0) && !rt->isFbTex;
+        uint32_t hwOffset = valid ? rt->offset : g_zeroTexOffset;
+        uint16_t hwWidth = valid ? rt->width : 16;
+        uint16_t hwHeight = valid ? rt->height : 16;
+        uint32_t hwPitch = valid ? (useSwz ? 0 : rt->pitch) : 64;
+        uint8_t hwSwz = useSwz ? 1 : 0;
+        uint8_t hwRemap = (valid && rt->isFbTex) ? 1 : 0;
+        bool useLin = (g_filterMode != FILTER_NONE) && (!valid || rt->linearFilter != 0);
+        uint8_t minF = useLin ? GCM_TEXTURE_LINEAR : GCM_TEXTURE_NEAREST;
+        uint8_t magF = useLin ? GCM_TEXTURE_LINEAR : GCM_TEXTURE_NEAREST;
+        uint8_t ws = valid ? rsxConvertWrap(rt->cms) : GCM_TEXTURE_CLAMP_TO_EDGE;
+        uint8_t wt = valid ? rsxConvertWrap(rt->cmt) : GCM_TEXTURE_CLAMP_TO_EDGE;
+
+        RsxTexUnitCache& tc = g_texUnitCache[t];
+        if (tc.valid && tc.offset == hwOffset && tc.w == hwWidth && tc.h == hwHeight &&
+            tc.pitch == hwPitch && tc.swz == hwSwz && tc.remap == hwRemap &&
+            tc.minF == minF && tc.ws == ws && tc.wt == wt) {
+            continue;
+        }
+
         gcmTexture hwTex;
         memset(&hwTex, 0, sizeof(hwTex));
         hwTex.format = GCM_TEXTURE_FORMAT_A8R8G8B8 | (useSwz ? GCM_TEXTURE_FORMAT_SWZ : GCM_TEXTURE_FORMAT_LIN);
         hwTex.mipmap = 1;
         hwTex.dimension = GCM_TEXTURE_DIMS_2D;
         hwTex.cubemap = GCM_FALSE;
-        hwTex.remap = (valid && rt->isFbTex) ? RSX_REMAP_XRGB : RSX_REMAP_RGBA;
-        hwTex.width = valid ? rt->width : 16;
-        hwTex.height = valid ? rt->height : 16;
+        hwTex.remap = hwRemap ? RSX_REMAP_XRGB : RSX_REMAP_RGBA;
+        hwTex.width = hwWidth;
+        hwTex.height = hwHeight;
         hwTex.depth = 1;
         hwTex.location = GCM_LOCATION_RSX;
-        hwTex.pitch = valid ? (useSwz ? 0 : rt->pitch) : 64;
-        hwTex.offset = valid ? rt->offset : g_zeroTexOffset;
+        hwTex.pitch = hwPitch;
+        hwTex.offset = hwOffset;
 
         rsxLoadTexture(g_gcmCtx, t, &hwTex);
         rsxTextureControl(g_gcmCtx, t, GCM_TRUE, 0, 0, GCM_TEXTURE_MAX_ANISO_1);
-
-        bool useLin = (g_filterMode != FILTER_NONE) && (!valid || rt->linearFilter != 0);
-        uint8_t minF = useLin ? GCM_TEXTURE_LINEAR : GCM_TEXTURE_NEAREST;
-        uint8_t magF = useLin ? GCM_TEXTURE_LINEAR : GCM_TEXTURE_NEAREST;
         rsxTextureFilter(g_gcmCtx, t, 0, minF, magF, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
-
-        uint8_t ws = valid ? rsxConvertWrap(rt->cms) : GCM_TEXTURE_CLAMP_TO_EDGE;
-        uint8_t wt = valid ? rsxConvertWrap(rt->cmt) : GCM_TEXTURE_CLAMP_TO_EDGE;
         rsxTextureWrapMode(g_gcmCtx, t, ws, wt, GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_NEVER, 0);
+
+        tc.valid = 1;
+        tc.offset = hwOffset;
+        tc.w = hwWidth;
+        tc.h = hwHeight;
+        tc.pitch = hwPitch;
+        tc.swz = hwSwz;
+        tc.remap = hwRemap;
+        tc.minF = minF;
+        tc.ws = ws;
+        tc.wt = wt;
     }
 
     float noiseP0[4] = { g_noiseScale,
@@ -2792,6 +3093,7 @@ void GfxRenderingAPIRSX::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
         if (!sameFp) {
             uint32_t alignPos = (g_fpPoolPos + 127u) & ~127u;
             if (alignPos + g_curShader->specSize > RSX_FP_POOL_SIZE) {
+                g_fpWrapCount++;
                 rsxWaitIdle();
                 alignPos = 0;
             }
@@ -2837,7 +3139,7 @@ void GfxRenderingAPIRSX::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
         }
     } else {
         g_fallbackDraws++;
-        if (g_fallbackDraws <= 4u) {
+        if (g_frameCount <= 120u && g_fallbackDraws <= 4u) {
             ps3BootTraceFmt("shader: fallback f=%u id0=0x%llx id1=0x%llx specV=%d dyn=%d sz=%u",
                             (unsigned)g_frameCount,
                             (unsigned long long)g_curShader->shader_id0,
@@ -2858,8 +3160,9 @@ void GfxRenderingAPIRSX::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
             uint32_t fpSize = g_curShader->cc.opt_2cyc ? g_f3d2FpSize : g_f3d1FpSize;
             uint32_t alignPos = (g_fpPoolPos + 127u) & ~127u;
             if (alignPos + fpSize > RSX_FP_POOL_SIZE) {
+                g_fpWrapCount++;
                 static int s_fpWraps = 0;
-                if (s_fpWraps < 2) {
+                if (g_frameCount <= 120u && s_fpWraps < 2) {
                     s_fpWraps++;
                     ps3BootTraceFmt("rsx: fp wrap #%d f=%u pos=%u sz=%u",
                                     s_fpWraps, (unsigned)g_frameCount, (unsigned)alignPos, (unsigned)fpSize);
@@ -2944,7 +3247,7 @@ void GfxRenderingAPIRSX::DrawTriangles(float buf_vbo[], size_t buf_vbo_len, size
     rsxDrawVertexArray(g_gcmCtx, GCM_TYPE_TRIANGLES, 0, numVerts);
 
     g_drawsThisFrame++;
-    if ((g_drawsThisFrame & 63u) == 63u) {
+    if ((g_drawsThisFrame & 255u) == 255u) {
         rsxFlushBuffer(g_gcmCtx);
     }
 }
@@ -2968,12 +3271,19 @@ void GfxRenderingAPIRSX::OnResize() {
 }
 
 void GfxRenderingAPIRSX::StartFrame() {
-    ps3RsxEnsureFifoSpace(8192);
+    rsxWaitForPrevFrameLabel();
+    g_inGameStartFrame = 1;
+    g_frameStartUs = rsxGetTimeUs();
+    g_curFrameCpuUs = 0;
+    g_curFrameTexUp = 0;
+    ps3RsxEnsureFifoSpace(0x10000u);
     g_noiseFrame++;
     g_activeFbId = 0;
     g_drewToScreenThisFrame = 0;
     g_drawsThisFrame = 0;
     g_loadedVpKind = 0;
+    g_boundAttrMask = 0xFFFFu;
+    rsxInvalidateTexUnitCache();
     g_fpCache.valid = 0;
     g_fpCache.fpOffset = 0;
     static const float kDefAttr[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -3000,6 +3310,12 @@ void GfxRenderingAPIRSX::StartFrame() {
 
 void GfxRenderingAPIRSX::EndFrame() {
     if (g_rsxReady) {
+        uint64_t now = rsxGetTimeUs();
+        if (g_frameStartUs != 0 && now > g_frameStartUs) {
+            uint64_t cpuUs = now - g_frameStartUs;
+            g_curFrameCpuUs = (uint32_t)((cpuUs > 9999999ULL) ? 9999999ULL : cpuUs);
+            g_perfWindowCpuUs += cpuUs;
+        }
         rsxFlushBuffer(g_gcmCtx);
     }
 }
@@ -3076,6 +3392,7 @@ void GfxRenderingAPIRSX::UpdateFramebufferParameters(int fb_id, uint32_t width, 
             rt.isFbTex = 1;
             rt.isSwizzled = 0;
         }
+        rsxInvalidateTexUnitCache();
     }
 }
 
@@ -3087,7 +3404,7 @@ void GfxRenderingAPIRSX::StartDrawToFramebuffer(int fbId, float noiseScale) {
         fbId = 0;
     }
     static int s_offFbLogs = 0;
-    if (fbId >= 3 && s_offFbLogs < 3) {
+    if (fbId >= 3 && g_frameCount <= 120u && s_offFbLogs < 3) {
         s_offFbLogs++;
         ps3BootTraceFmt("rsx: offscreen#%d f=%u fb=%d", s_offFbLogs, (unsigned)g_frameCount, fbId);
     }
@@ -3105,6 +3422,7 @@ void GfxRenderingAPIRSX::StartDrawToFramebuffer(int fbId, float noiseScale) {
         }
         if (leavingOffscreen) {
             rsxInvalidateTextureCache(g_gcmCtx, GCM_INVALIDATE_TEXTURE);
+            rsxInvalidateTexUnitCache();
         }
     }
 }
@@ -3160,7 +3478,7 @@ void GfxRenderingAPIRSX::CopyFramebuffer(int fbDstId, int fbSrcId, int srcX0, in
         }
 
         static int s_copyFbLog = 0;
-        if (s_copyFbLog < 3) {
+        if (g_frameCount <= 120u && s_copyFbLog < 3) {
             s_copyFbLog++;
             ps3BootTraceFmt("rsx: copyfb#%d f=%u src=%d dst=%d box=(%d,%d,%d,%d)",
                             s_copyFbLog, (unsigned)g_frameCount, fbSrcId, fbDstId,
@@ -3243,7 +3561,7 @@ void GfxRenderingAPIRSX::ClearFramebuffer(bool color, bool depth) {
 
 void GfxRenderingAPIRSX::ReadFramebufferToCPU(int fbId, uint32_t width, uint32_t height, uint16_t* rgba16Buf) {
     static int s_readFbLog = 0;
-    if (s_readFbLog < 6) {
+    if (g_frameCount <= 120u && s_readFbLog < 6) {
         s_readFbLog++;
         ps3BootTraceFmt("rsx: readfb#%d f=%u fb=%d w=%u h=%u",
                         s_readFbLog, (unsigned)g_frameCount, fbId, (unsigned)width, (unsigned)height);
@@ -3251,7 +3569,9 @@ void GfxRenderingAPIRSX::ReadFramebufferToCPU(int fbId, uint32_t width, uint32_t
     if (!rgba16Buf || width == 0 || height == 0 || fbId < 0 || fbId >= (int)g_framebuffers.size()) {
         return;
     }
-    rsxWaitIdle();
+    if (!(g_drawsThisFrame == 0 && g_frameLabel && *g_frameLabel == g_frameCount)) {
+        rsxWaitIdle();
+    }
     bool isScreen = rsxIsScreenFb(fbId);
     const uint32_t* srcPtr = isScreen ? (const uint32_t*)g_colorBuffers[g_curFb] : g_framebuffers[fbId].colorPtr;
     uint32_t srcW = isScreen ? g_displayWidth : g_framebuffers[fbId].width;
@@ -3294,17 +3614,14 @@ GfxRenderingAPIRSX::GetPixelDepth(int fb_id, const std::set<std::pair<float, flo
     static int s_depthLog = 0;
     if (!coordinates.empty()) {
         ps3WdSet(45, g_frameCount, (uint32_t)fb_id, "RSX_Depth");
-        static int s_depthWin = 0;
-        if (s_depthLog < 6 || (g_frameCount >= 1468u && s_depthWin < 16)) {
-            if (s_depthLog < 6) {
-                s_depthLog++;
-            } else {
-                s_depthWin++;
-            }
+        if (g_frameCount <= 120u && s_depthLog < 2) {
+            s_depthLog++;
             ps3BootTraceFmt("rsx: depth#%d f=%u fb=%d n=%u",
                             s_depthLog, (unsigned)g_frameCount, fb_id, (unsigned)coordinates.size());
         }
-        rsxWaitIdle();
+        if (!(g_drawsThisFrame == 0 && g_frameLabel && *g_frameLabel == g_frameCount)) {
+            rsxWaitIdle();
+        }
     }
     const uint32_t* depthBase = (const uint32_t*)g_depthBuffer;
     for (const auto& coord : coordinates) {
@@ -3350,6 +3667,7 @@ void GfxRenderingAPIRSX::DeleteTexture(uint32_t texId) {
         g_textures[texId].vramPtr = NULL;
     }
     memset(&g_textures[texId], 0, sizeof(RsxTexture));
+    rsxInvalidateTexUnitCache();
 }
 
 void GfxRenderingAPIRSX::SetTextureFilter(FilteringMode mode) {
@@ -3370,6 +3688,38 @@ ImTextureID GfxRenderingAPIRSX::GetTextureById(int id) {
 
 void GfxRenderingAPIRSX::SetCurrentPrimDepth(float depth) {
     mCurrentPrimDepth = depth;
+}
+
+extern "C" void ps3RsxDumpSpikeLog(void) {
+    char sumMsg[192];
+    snprintf(sumMsg, sizeof(sumMsg),
+             "rsx: to=%u/%u/%u/%u err=%u tot=%u fifoW=%u vtxW=%u fpW=%u sh=%u",
+             (unsigned)g_toFifo, (unsigned)g_toLbl, (unsigned)g_toFlip,
+             (unsigned)g_toIdle, (unsigned)g_flipErr, (unsigned)g_spikeTotal,
+             (unsigned)g_fifoWraps, (unsigned)g_vtxWrapCount,
+             (unsigned)g_fpWrapCount, (unsigned)g_shaderPool.size());
+    ps3BootTrace(sumMsg);
+    rsxAppendUsbLog(sumMsg);
+    uint32_t start = (g_spikeTotal > 32u) ? (g_spikeTotal - 32u) : 0u;
+    if (start < g_spikeDumped) {
+        start = g_spikeDumped;
+    }
+    for (uint32_t idx = start; idx < g_spikeTotal; ++idx) {
+        const RsxSpikeEntry& s = g_spikeRing[idx & 31u];
+        char spMsg[192];
+        snprintf(spMsg, sizeof(spMsg),
+                 "rsx: spike f=%u dt=%u.%ums cpu=%u.%ums flip=%u.%ums dr=%u tex=%u w=%u/%u/%u st=%u(%s)",
+                 (unsigned)s.frame,
+                 (unsigned)(s.deltaUs / 1000u), (unsigned)((s.deltaUs % 1000u) / 100u),
+                 (unsigned)(s.cpuUs / 1000u), (unsigned)((s.cpuUs % 1000u) / 100u),
+                 (unsigned)(s.flipUs / 1000u), (unsigned)((s.flipUs % 1000u) / 100u),
+                 (unsigned)s.draws, (unsigned)s.texUp,
+                 (unsigned)s.wraps, (unsigned)s.vtxWraps, (unsigned)s.fpWraps,
+                 (unsigned)s.stage, s.name);
+        ps3BootTrace(spMsg);
+        rsxAppendUsbLog(spMsg);
+    }
+    g_spikeDumped = g_spikeTotal;
 }
 
 }

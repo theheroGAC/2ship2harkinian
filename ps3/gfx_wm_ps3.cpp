@@ -128,12 +128,19 @@ void GfxWindowBackendPS3::HandleEvents() {
         mIsRunning = false;
         return;
     }
-    Ps3PadState pad;
-    ps3InputGetState(0, &pad);
     if (!ps3UiIsQuickMenuOpen()) {
+        Ps3PadState pad;
+        ps3InputGetState(0, &pad);
+        uint32_t pressed = ps3InputConsumePressed(0) | pad.pressed;
+        int benOpen = ps3UiIsBenMenuOpen();
+        if (benOpen && (pressed & PS3_BTN_SELECT)) {
+            ps3InputSuppressUntilReleased(0, pad.buttons);
+            ps3UiToggleBenMenu();
+            return;
+        }
         bool l3r3Combo = ((pad.buttons & (PS3_BTN_L3 | PS3_BTN_R3)) == (PS3_BTN_L3 | PS3_BTN_R3)) &&
-                         ((pad.pressed & (PS3_BTN_L3 | PS3_BTN_R3)) != 0);
-        if ((pad.pressed & PS3_BTN_SELECT) || l3r3Combo) {
+                         ((pressed & (PS3_BTN_L3 | PS3_BTN_R3)) != 0);
+        if (!benOpen && ((pressed & PS3_BTN_SELECT) || l3r3Combo)) {
             ps3UiOpenQuickMenu();
         }
     }
